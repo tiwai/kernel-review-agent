@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""
+List the reviews that still have open findings, i.e. the ones
+--refresh-fix-status would look at (fix-status missing or 'not-fixed' /
+'fixed-upstream'; only 'fixed' is final).
+
+Only the small review-inline.json (or the '[Finding N — ...]' headers of an
+old review-inline.txt) is read, no git or LLM access.
+
+Usage:
+  list-open-reviews [output-dir]            # one "<sha> <open>/<total>" per line
+  list-open-reviews --sha-only [output-dir] # just the commit hashes
+  list-open-reviews --status not-fixed ...  # only count/list these statuses
+  list-open-reviews --count ...             # only print the number of reviews
+  list-open-reviews --list FILE output-dir  # only check the commits in FILE
+
+FILE is a commit list, e.g. db/branches/SLE12-SP5/list: one commit per line,
+the full hash first, optionally followed by the subject.  Blank lines and
+'#' comments are ignored.  --list may be given several times.  With a list
+only the listed commits are looked up (no directory scan).
+
+The output dir defaults to config.DEFAULT_OUTPUT_DIR.  Hashes can be fed to
+the agent, e.g.:
+  kernel_review_agent.py --refresh-fix-status $(list-open-reviews --sha-only) ...
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+
+SHA_RE = re.compile(r'[0-9a-f]{40}')
+HEADER_RE = re.compile(r'^\[Finding \d+(?: — (.*))?\]$', re.M)
+STATUS_RE = re.compile(r'(?:^| — |, )fix-status: ([\w-]+)')
+
+
+def finding_statuses(commit_dir):
+    """Fix-status of each finding of a review, None if it has no review"""
+    path = os.path.join(commit_dir, 'review-inline.json')
+    try:
+        with open(path) as f:
+            return [fd.get('fix-status') or 'not-fixed'
+                    for fd in json.load(f).get('findings') or []]
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError):
+        return None
+    try:
+        with open(os.path.join(commit_dir, 'review-inline.txt')) as f:
+            text = f.read()
+    except OSError:
+        return None
+    out = []
+    for m in HEADER_RE.finditer(text):
+        s = STATUS_RE.search(m.group(1) or '')
+        out.append(s.group(1) if s else 'not-fixed')
+    return out
+
+
+def review_dirs(output_dir):
+    # <output-dir>/<sha[:2]>/<sha>/ (the output dir may be a kernel tree)
+    try:
+        subs = sorted(e.name for e in os.scandir(output_dir)
+                      if e.is_dir() and re.fullmatch(r'[0-9a-f]{2}', e.name))
+    except OSError as e:
+        sys.exit(f"Error: {e}")
+    for sub in subs:
+        for e in sorted(os.scandir(os.path.join(output_dir, sub)), key=lambda e: e.name):
+            if e.is_dir() and SHA_RE.fullmatch(e.name) and e.name[:2] == sub:
+                yield e.name, e.path
+
+
+def listed_dirs(output_dir, list_files):
+    """Review dirs of the commits in the list files (in list order, no dups)"""
+    seen = set()
+    for lf in list_files:
+        try:
+            with open(lf) as f:
+                lines = f.readlines()
+        except OSError as e:
+            sys.exit(f"Error: {e}")
+        for line in lines:
+            tok = line.split(None, 1)
+            sha = tok[0].lower() if tok else ''
+            if not SHA_RE.fullmatch(sha) or sha in seen:
+                continue
+            seen.add(sha)
+            path = os.path.join(output_dir, sha[:2], sha)
+            if os.path.isdir(path):
+                yield sha, path
+
+
+def main():
+    ap = argparse.ArgumentParser(description="List reviews with open findings")
+    ap.add_argument('output_dir', nargs='?')
+    ap.add_argument('--list', action='append', metavar='FILE',
+                    help="only check the commits listed in FILE (repeatable)")
+    ap.add_argument('--sha-only', action='store_true', help="print only commit hashes")
+    ap.add_argument('--count', action='store_true', help="print only the number of reviews")
+    ap.add_argument('--status', action='append',
+                    choices=['not-fixed', 'fixed-upstream'],
+                    help="only consider findings with this status (repeatable; "
+                         "default: both)")
+    args = ap.parse_args()
+
+    out_dir = args.output_dir
+    if out_dir is None:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import config
+        out_dir = config.DEFAULT_OUTPUT_DIR
+    wanted = set(args.status or ['not-fixed', 'fixed-upstream'])
+
+    n = 0
+    dirs = listed_dirs(out_dir, args.list) if args.list else review_dirs(out_dir)
+    for sha, path in dirs:
+        statuses = finding_statuses(path)
+        if not statuses:
+            continue
+        open_n = sum(1 for s in statuses if s in wanted)
+        if not open_n:
+            continue
+        n += 1
+        if args.count:
+            continue
+        print(sha if args.sha_only else f"{sha} {open_n}/{len(statuses)}")
+    if args.count:
+        print(n)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except BrokenPipeError:
+        pass
