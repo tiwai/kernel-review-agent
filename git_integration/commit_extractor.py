@@ -18,6 +18,9 @@ class Commit:
     files: List[str]
     distro_commit: Optional[str] = None     # Extracted from distro-specific tag (e.g. suse-commit:)
     upstream_commit: Optional[str] = None   # Extracted from upstream reference tag
+    # ID the review is filed and shown under when it differs from sha
+    # (--key-by distro: the kernel-source commit instead of the expanded-tree one)
+    review_id: Optional[str] = None
 
 
 class CommitExtractor:

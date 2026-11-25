@@ -3,6 +3,7 @@
 import textwrap
 from typing import List, Dict, Optional
 from git_integration import Commit
+from .review_key import remap_findings, TREE_COMMIT_KEY
 
 
 class ReportFormatter:
@@ -50,9 +51,15 @@ class ReportFormatter:
         """
         lines = []
 
+        # Keyed by another ID (--key-by distro): show that one, and keep the
+        # reviewed tree's own commit ID out of the review text
+        review_id = None if is_patch else getattr(commit, 'review_id', None)
+        if review_id:
+            findings, summary = remap_findings(findings, summary, {commit.sha: review_id})
+
         # Header: commit SHA (omit for patches)
         if not is_patch:
-            lines.append(f"commit {commit.sha}")
+            lines.append(f"commit {review_id or commit.sha}")
 
         # Author line
         lines.append(f"Author: {commit.author}")
@@ -69,7 +76,11 @@ class ReportFormatter:
                 lines.append("")
         else:
             # Distro and upstream commit information (if present in commit mode)
-            if commit.distro_commit or commit.upstream_commit:
+            if review_id:
+                lines.append("Tree-commit: " + commit.sha)
+                if commit.upstream_commit:
+                    lines.append(f"Git-commit: {commit.upstream_commit}")
+            elif commit.distro_commit or commit.upstream_commit:
                 if commit.distro_commit:
                     lines.append(f"distro-commit: {commit.distro_commit}")
                 if commit.upstream_commit:

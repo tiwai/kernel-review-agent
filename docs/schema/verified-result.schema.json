@@ -23,6 +23,7 @@
     "subject": { "type": "string", "description": "Copied from the review JSON" },
     "author": { "type": "string", "description": "Copied from the review JSON" },
     "distro-commit": { "type": "string", "description": "Copied from the review JSON" },
+    "tree-commit": { "type": "string", "description": "Copied from the review JSON (--key-by distro only)" },
     "upstream-commit": { "type": ["string", "null"], "description": "Copied from the review JSON" },
     "branch": {
       "description": "Target branch, always with the origin/ prefix",

@@ -2,6 +2,7 @@
 
 from typing import List, Dict, Optional
 from git_integration import Commit
+from .review_key import remap_findings, TREE_COMMIT_KEY
 from .fix_info import summarize_future_fixes as _summarize_future_fixes
 
 
@@ -45,13 +46,19 @@ class JSONReportFormatter:
         """
         report: Dict = {}
 
+        review_id = None if is_patch else getattr(commit, 'review_id', None)
+        if review_id:
+            findings, summary = remap_findings(findings, summary, {commit.sha: review_id})
+
         if not is_patch:
-            report["commit"] = commit.sha
+            report["commit"] = review_id or commit.sha
 
         report["author"] = commit.author
         report["subject"] = commit.subject
 
-        if not is_patch and commit.distro_commit:
+        if review_id:
+            report[TREE_COMMIT_KEY] = commit.sha
+        elif not is_patch and commit.distro_commit:
             report["distro-commit"] = commit.distro_commit
 
         if commit.upstream_commit:

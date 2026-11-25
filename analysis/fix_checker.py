@@ -58,7 +58,9 @@ class FixChecker:
         upstream_ref: str = 'origin/master',
         verbose: bool = False,
         debug: bool = False,
+        key_by: str = 'commit',
     ):
+        self.key_by = key_by
         self.downstream_dir = downstream_dir or '.'
         self.branch = normalize_branch(target_branch)
         self.upstream_dir = upstream_dir
@@ -67,6 +69,18 @@ class FixChecker:
         self.debug = debug
 
     # ------------------------------------------------------------------ git
+
+    def _report_id(self, sha: str) -> str:
+        """ID shown for a later downstream commit in future-fix.
+
+        --key-by distro: the commit named by its suse-commit tag (the
+        kernel-source commit), so no expanded-tree ID leaks into the review.
+        """
+        if self.key_by != 'distro':
+            return sha
+        msg = self._git(self.downstream_dir, ['log', '-n', '1', '--format=%B', sha]) or ''
+        m = re.search(r'^(?:suse|distro)-commit:\s*([0-9a-f]{40})\s*$', msg, re.M | re.I)
+        return m.group(1).lower() if m else sha
 
     def _git(self, repo: str, args: List[str]) -> Optional[str]:
         """Run git in repo; None on failure.  Callers keep every walk range-bounded."""
@@ -257,7 +271,7 @@ class FixChecker:
                     else:
                         fixes_up.append(f"{full[:12]} (upstream)")
                 else:
-                    fixes_down.append(f"{full[:12]} ({c['where']})")
+                    fixes_down.append(f"{self._report_id(full)[:12]} ({c['where']})")
             if fixes_down:
                 f[FIX_STATUS_KEY] = 'fixed'
             elif fixes_up:

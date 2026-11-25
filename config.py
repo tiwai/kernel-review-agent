@@ -144,6 +144,10 @@ def load_configuration():
 
         # Output defaults
         'DEFAULT_OUTPUT_DIR': '.',
+        # Which commit ID reviews are filed under: 'commit' (the reviewed commit)
+        # or 'distro' (the commit named by its distro-commit tag, e.g. the
+        # kernel-source.git commit for an expanded SUSE tree)
+        'REVIEW_KEY': 'commit',
 
         # Debug options
         'DEBUG_DUMP_DIR': 'debug_dumps',
@@ -180,6 +184,11 @@ def load_configuration():
     if not config.get('UPSTREAM_REPO') and config.get('UPSTREAM_LINUX_REPO'):
         config['UPSTREAM_REPO'] = config['UPSTREAM_LINUX_REPO']
 
+    if config.get('REVIEW_KEY') not in ('commit', 'distro'):
+        print(f"Warning: invalid REVIEW_KEY {config.get('REVIEW_KEY')!r} "
+              "(expected 'commit' or 'distro'); using 'commit'", file=sys.stderr)
+        config['REVIEW_KEY'] = 'commit'
+
     return config
 
 
@@ -215,6 +224,7 @@ RETRY_BACKOFF = _config['RETRY_BACKOFF']
 LLM_TIMEOUT = _config['LLM_TIMEOUT']
 CONNECT_TIMEOUT = _config['CONNECT_TIMEOUT']
 DEFAULT_OUTPUT_DIR = _config['DEFAULT_OUTPUT_DIR']
+REVIEW_KEY = _config['REVIEW_KEY']
 DEBUG_DUMP_DIR = _config['DEBUG_DUMP_DIR']
 PATCH_REPO = _config['PATCH_REPO']
 UPSTREAM_REPO = _config['UPSTREAM_REPO']

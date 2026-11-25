@@ -3,6 +3,7 @@
 import json
 from typing import List, Dict, Optional
 from git_integration import Commit
+from .review_key import TREE_COMMIT_KEY
 from .fix_info import summarize_future_fixes
 
 
@@ -54,8 +55,9 @@ class MetadataGenerator:
             metadata["future-fix"] = summarize_future_fixes(findings)
 
         # Include commit SHA for commits (not for patches)
+        review_id = None if is_patch else getattr(commit, 'review_id', None)
         if not is_patch:
-            metadata["sha"] = commit.sha
+            metadata["sha"] = review_id or commit.sha
 
         # Include elapsed time if provided
         if elapsed_time is not None:
@@ -72,7 +74,9 @@ class MetadataGenerator:
             metadata["total-tokens"] = input_tokens + output_tokens
 
         # Include distro commit ID if present (not in patch mode)
-        if not is_patch and commit.distro_commit:
+        if review_id:
+            metadata[TREE_COMMIT_KEY] = commit.sha
+        elif not is_patch and commit.distro_commit:
             metadata["distro-commit"] = commit.distro_commit
 
         # Include upstream commit if present
@@ -124,7 +128,7 @@ class MetadataGenerator:
         """
         metadata = {
             "author": commit.author,
-            "sha": commit.sha,
+            "sha": getattr(commit, 'review_id', None) or commit.sha,
             "subject": commit.subject,
             "message": commit.message,  # Full commit message for re-verification
             "diff": commit.diff,  # Full diff needed for re-verification
@@ -133,6 +137,9 @@ class MetadataGenerator:
             "findings": findings,  # Include full findings list
             "verification_status": "pre_verification"
         }
+
+        if getattr(commit, 'review_id', None):
+            metadata[TREE_COMMIT_KEY] = commit.sha
 
         # Add change categories if provided (from Task 1)
         if categories:

@@ -152,14 +152,19 @@ def parse_inline_txt(text: str, pre_findings: Optional[List[Dict]] = None) -> Di
     for line in lines:
         if line.startswith('>') or _FINDING_HEADER_RE.match(line):
             break
+        if line.startswith('commit ') and 'commit' not in data:
+            data['commit'] = line[len('commit '):].strip()
+            continue
         key, sep, value = line.partition(': ')
         if not sep:
             continue
         value = value.strip()
         if key == 'Author' and 'author' not in data:
             data['author'] = value
-        elif key == 'distro-commit':
+        elif key in ('distro-commit', 'suse-commit'):
             data['distro-commit'] = value
+        elif key == 'Tree-commit':
+            data['tree-commit'] = value
         elif key == 'Git-commit':
             data['upstream-commit'] = value
         elif key == 'Verified-against':

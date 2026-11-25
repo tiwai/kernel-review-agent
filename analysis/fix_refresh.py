@@ -21,6 +21,7 @@ from typing import Dict, List, Optional
 
 from output.fix_info import FIX_STATUS_KEY, FUTURE_FIX_KEY, summarize_future_fixes
 from output.inline_parser import load_inline_review
+from output.review_key import stored_ids
 from .fix_checker import FixChecker
 
 STATE_FILE = 'review-fix-check.json'
@@ -135,7 +136,8 @@ def refresh_review_dir(commit_dir: str, checker: FixChecker, llm, force: bool = 
         result['reason'] = 'branch tips did not move'
         return result
 
-    sha = pre.get('sha') or inline.get('commit') or os.path.basename(commit_dir)
+    # git object in the reviewed tree (the review may be keyed by another ID)
+    sha = stored_ids(inline, pre)[0] or os.path.basename(commit_dir)
     upstream_sha = inline.get('upstream-commit') or pre.get('upstream_commit')
     if 'diff' in pre:
         commit = SimpleNamespace(

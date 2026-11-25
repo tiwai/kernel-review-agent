@@ -135,8 +135,10 @@ class ReviewWorkflow:
 
         # Reconstruct commit object from saved data
         from git_integration import Commit
+        from output.review_key import stored_ids
+        tree_sha_, review_id = stored_ids(None, pre_data)
         commit = Commit(
-            sha=pre_data['sha'],
+            sha=tree_sha_,
             author=pre_data.get('author', 'Unknown'),
             date=pre_data.get('date', 'Unknown'),  # Add date field
             subject=pre_data['subject'],
@@ -144,7 +146,8 @@ class ReviewWorkflow:
             diff=pre_data['diff'],
             files=pre_data.get('files', []),
             upstream_commit=pre_data.get('upstream_commit'),
-            distro_commit=pre_data.get('upstream_verification', pre_data.get('suse_upstream_verification', {})).get('distro_commit_sha')
+            distro_commit=pre_data.get('upstream_verification', pre_data.get('suse_upstream_verification', {})).get('distro_commit_sha'),
+            review_id=review_id
         )
 
         # Reconstruct context
@@ -273,7 +276,8 @@ class ReviewWorkflow:
             pre_data = json.load(f)
         inline_data = load_inline_review(inline_path, pre_data)
 
-        sha = inline_data.get('commit') or pre_data.get('sha', '')
+        from output.review_key import stored_ids
+        sha, review_id = stored_ids(inline_data, pre_data)
         subject = inline_data.get('subject', pre_data.get('subject', ''))
 
         if self.verbose:
@@ -293,7 +297,8 @@ class ReviewWorkflow:
             diff=pre_data['diff'],
             files=pre_data.get('files', []),
             upstream_commit=inline_data.get('upstream-commit') or pre_data.get('upstream_commit'),
-            distro_commit=inline_data.get('distro-commit') or pre_data.get('upstream_verification', {}).get('distro_commit_sha')
+            distro_commit=inline_data.get('distro-commit') or pre_data.get('upstream_verification', {}).get('distro_commit_sha'),
+            review_id=review_id
         )
 
         context = {

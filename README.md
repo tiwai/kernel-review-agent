@@ -263,6 +263,28 @@ python kernel_review_agent.py HEAD --provider google \
     --google-credentials /path/to/key.json
 ```
 
+### Distro-keyed reviews (`--key-by distro`)
+
+By default reviews are filed under the reviewed commit
+(`<output-dir>/<sha[:2]>/<sha>/`).  When the reviewed tree is derived from a
+distribution's patch repository (e.g. the expanded SUSE kernel tree, whose commits
+carry a `suse-commit:` tag naming the kernel-source.git commit), `--key-by distro`
+(or `"REVIEW_KEY": "distro"` in the config) files them under that distro commit
+instead.  The review text and JSON then show the distro commit as `commit`,
+the reviewed commit only as `tree-commit` (`Tree-commit:` in review-inline.txt), and
+later-fix IDs (`future-fix`) are given as distro commits too.  A commit without
+a distro-commit tag fails in this mode.
+
+`--refresh-fix-status` and `--reverify-update` accept either ID.
+
+```bash
+# Convert an existing database (the source is only read)
+./convert-review-db --ksexp-db ksexp.db --tree-repo ~/kernel/suse/expand/kernel db/model db-distro/model
+
+# Open findings; --list files may hold tree commits, --tree-ids prints tree commits
+./list-open-reviews --list branches/SL-16.0/list --tree-ids --sha-only db-distro/model
+```
+
 ### Output Options
 
 ```bash

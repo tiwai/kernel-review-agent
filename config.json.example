@@ -39,6 +39,8 @@
   "HOST_RESET_MAX_ATTEMPTS": 0,
 
   "DEFAULT_OUTPUT_DIR": ".",
+  "_comment_review_key": "Commit ID reviews are filed under: \"commit\" (the reviewed commit) or \"distro\" (the commit named by its distro-commit tag, e.g. the kernel-source commit of an expanded SUSE tree)",
+  "REVIEW_KEY": "commit",
   "DEBUG_DUMP_DIR": "debug_dumps",
 
   "_comment_upstream_review": "Upstream review mode: enable commit message quality, Fixes: tag detection/validation, and subjective checks (default: false)",

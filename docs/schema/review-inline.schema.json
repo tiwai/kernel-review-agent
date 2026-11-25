@@ -9,7 +9,8 @@
     "commit": { "type": "string", "description": "Omitted when reviewing a patch file" },
     "author": { "type": "string" },
     "subject": { "type": "string" },
-    "distro-commit": { "type": "string" },
+    "distro-commit": { "type": "string", "description": "Not written with --key-by distro (then \"commit\" is the distro commit)" },
+    "tree-commit": { "type": "string", "description": "Only with --key-by distro: the reviewed commit of the tree, while \"commit\" is the distro commit" },
     "upstream-commit": { "type": "string" },
     "upstream-verification": {
       "type": "object",

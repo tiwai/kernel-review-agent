@@ -88,6 +88,8 @@ from prompt_management.prompt_set_mapper import PromptSetMapper
 from analysis import ReviewWorkflow, HybridReviewWorkflow
 from analysis.fix_checker import FixChecker
 from output import ReportFormatter, JSONReportFormatter, MetadataGenerator
+from output.review_key import (KEY_BY_CHOICES, resolve_review_id, review_dir, stored_ids,
+                               remap_findings)
 
 
 def thinking_kwargs(args) -> dict:
@@ -98,6 +100,26 @@ def thinking_kwargs(args) -> dict:
     if args.chat_template_kwargs:
         kwargs['chat_template_kwargs'] = args.chat_template_kwargs
     return kwargs
+
+
+def locate_review(args, git, ref):
+    """(review dir, commit or None) of an existing review for ref.
+
+    ref is a commit of the reviewed tree; with --key-by distro it may also be the
+    review ID itself (the kernel-source commit), which is not in the tree.
+    """
+    import re
+    if re.fullmatch(r'[0-9a-f]{40}', ref):
+        d = os.path.join(args.output_dir, ref[:2], ref)
+        if os.path.isdir(d):
+            try:
+                commit = git.get_commit(ref)
+            except Exception:
+                commit = None
+            return d, commit
+    commit = git.get_commit(ref)
+    resolve_review_id(commit, args.key_by)
+    return review_dir(args.output_dir, commit), commit
 
 
 def make_fix_checker(args, upstream_repo_extractor):
@@ -113,6 +135,7 @@ def make_fix_checker(args, upstream_repo_extractor):
         upstream_dir=upstream_repo_extractor.repo_path if upstream_repo_extractor else None,
         verbose=args.verbose,
         debug=args.debug,
+        key_by=args.key_by,
     )
 
 
@@ -141,8 +164,15 @@ def run_refresh_fix_status(args, git, llm, upstream_repo_extractor):
             except Exception as e:
                 print(f"Error: Invalid commit or range: {commit_arg}: {e}", file=sys.stderr)
                 return 1
-        dirs = [os.path.join(args.output_dir, sha[:2], sha) for sha in shas]
-        dirs = [d for d in dirs if os.path.isdir(d)]
+        dirs = []
+        for sha in shas:
+            try:
+                d = locate_review(args, git, sha)[0]
+            except Exception as e:
+                print(f"Warning: {sha[:12]}: {e}", file=sys.stderr)
+                continue
+            if os.path.isdir(d):
+                dirs.append(d)
     else:
         # <output-dir>/<sha[:2]>/<sha>/; the output dir may be the kernel tree itself,
         # so only accept directories named like a commit that hold a review
@@ -432,7 +462,8 @@ def process_commit_worker(instance_id, work_queue, results_queue, args, host_res
                             continue
 
                         sha_short = commit.sha[:12]
-                        commit_dir = os.path.join(args.output_dir, commit.sha[:2], commit.sha)
+                        resolve_review_id(commit, args.key_by)
+                        commit_dir = review_dir(args.output_dir, commit)
 
                         # Check if already processed
                         if not args.force and os.path.exists(commit_dir):
@@ -721,6 +752,16 @@ Examples:
         "--output-dir",
         default=config.DEFAULT_OUTPUT_DIR,
         help=f"Output directory for reports (default: {config.DEFAULT_OUTPUT_DIR})"
+    )
+
+    parser.add_argument(
+        "--key-by",
+        choices=KEY_BY_CHOICES,
+        default=config.REVIEW_KEY,
+        help="Commit ID the reviews are filed under: 'commit' (the reviewed commit, "
+             "default) or 'distro' (the commit named by its distro-commit tag, e.g. "
+             "the kernel-source.git commit of an expanded SUSE tree; the reviewed "
+             f"commit's own ID is kept as tree-commit) (default: {config.REVIEW_KEY})"
     )
 
     parser.add_argument(
@@ -1444,8 +1485,9 @@ Examples:
                     pre_data = json.load(f)
 
                 from git_integration import Commit
+                tree_sha_, review_id = stored_ids(None, pre_data)
                 commit = Commit(
-                    sha=pre_data['sha'],
+                    sha=tree_sha_,
                     author=pre_data.get('author', 'Unknown'),
                     date=pre_data.get('date', ''),
                     subject=pre_data['subject'],
@@ -1453,7 +1495,8 @@ Examples:
                     diff=pre_data['diff'],
                     files=pre_data.get('files', []),
                     upstream_commit=pre_data.get('upstream_commit'),
-                    distro_commit=pre_data.get('upstream_verification', pre_data.get('suse_upstream_verification', {})).get('distro_commit_sha')
+                    distro_commit=pre_data.get('upstream_verification', pre_data.get('suse_upstream_verification', {})).get('distro_commit_sha'),
+                    review_id=review_id
                 )
 
                 # Determine output directory (same as original)
@@ -1559,13 +1602,15 @@ Examples:
 
         for i, commit_sha in enumerate(commits, 1):
             try:
-                commit = git.get_commit(commit_sha)
+                commit_dir, commit = locate_review(args, git, commit_sha)
             except Exception as e:
                 print(f"✗ Could not resolve commit {commit_sha}: {e}", file=sys.stderr)
                 failed += 1
                 continue
-
-            commit_dir = os.path.join(args.output_dir, commit.sha[:2], commit.sha)
+            if commit is None:
+                # Keyed by an ID that is not in the tree: describe it from the review
+                from types import SimpleNamespace
+                commit = SimpleNamespace(sha=commit_sha, subject='', author='Unknown')
             inline_json_path = os.path.join(commit_dir, 'review-inline.json')
             txt_path = os.path.join(commit_dir, 'review-inline.txt')
 
@@ -1614,17 +1659,25 @@ Examples:
 
                 # Patch review-inline.json in-place (findings + summary only);
                 # txt-only reviews get just review-inline.txt rewritten below
+                tree_sha_, review_id = stored_ids(inline_data, pre_data)
+                new_findings, new_summary = result.findings, result.summary
+                if review_id:
+                    # keep the reviewed tree's own commit IDs out of the review text
+                    new_findings, new_summary = remap_findings(
+                        new_findings, new_summary, {tree_sha_: review_id})
+                    pruned = [remap_findings([p], None, {tree_sha_: review_id})[0][0]
+                              for p in pruned]
                 if inline_path == inline_json_path:
                     updated_inline = dict(inline_data)
-                    updated_inline['findings'] = [json_formatter._format_finding(f) for f in result.findings]
-                    updated_inline['summary'] = result.summary
+                    updated_inline['findings'] = [json_formatter._format_finding(f) for f in new_findings]
+                    updated_inline['summary'] = new_summary
                     metadata_gen.save_json(updated_inline, inline_json_path)
 
                 # Regenerate review-inline.txt with original timing/token metadata preserved
 
                 from git_integration import Commit as CommitObj
                 full_commit = CommitObj(
-                    sha=commit.sha,
+                    sha=tree_sha_ or commit.sha,
                     author=inline_data.get('author', commit.author),
                     date=pre_data.get('date', ''),
                     subject=inline_data.get('subject', commit.subject),
@@ -1632,7 +1685,8 @@ Examples:
                     diff=pre_data['diff'],
                     files=pre_data.get('files', []),
                     upstream_commit=inline_data.get('upstream-commit') or pre_data.get('upstream_commit'),
-                    distro_commit=inline_data.get('distro-commit') or pre_data.get('upstream_verification', {}).get('distro_commit_sha')
+                    distro_commit=inline_data.get('distro-commit') or pre_data.get('upstream_verification', {}).get('distro_commit_sha'),
+                    review_id=review_id
                 )
 
                 orig_elapsed = inline_data.get('review-time-seconds')
@@ -1670,7 +1724,7 @@ Examples:
 
                 # Write review-pruned.json
                 pruned_data = {
-                    'commit': commit.sha,
+                    'commit': review_id or full_commit.sha,
                     'subject': inline_data.get('subject', commit.subject),
                     'original-count': original_count,
                     'pruned-count': pruned_count,
@@ -1681,7 +1735,7 @@ Examples:
                 metadata_gen.save_json(pruned_data, pruned_path)
 
                 sha_short = commit.sha[:12]
-                print(f"✓ {sha_short}: {commit.subject}")
+                print(f"✓ {sha_short}: {inline_data.get('subject') or commit.subject}")
                 print(f"  Findings: {original_count} → {surviving_count} ({pruned_count} pruned)")
                 print(f"  Severity: {metadata['issue-severity-score']}")
                 if pruned_count > 0:
@@ -2048,7 +2102,8 @@ Examples:
 
                 # Build output directory path: output_dir/ab/abc123.../
                 sha_short = commit.sha[:12]
-                commit_dir = os.path.join(args.output_dir, commit.sha[:2], commit.sha)
+                resolve_review_id(commit, args.key_by)
+                commit_dir = review_dir(args.output_dir, commit)
 
                 # Check if commit was already processed (directory exists), unless --force
                 if not args.force and os.path.exists(commit_dir):

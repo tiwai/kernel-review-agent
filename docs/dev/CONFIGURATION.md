@@ -184,11 +184,13 @@ This sets `CATEGORIZE_MAX_TOKENS`, `ANALYZE_MAX_TOKENS`, and `VERIFY_MAX_TOKENS`
 ```json
 {
   "DEFAULT_OUTPUT_DIR": ".",
+  "REVIEW_KEY": "commit",
   "DEBUG_DUMP_DIR": "debug_dumps"
 }
 ```
 
 - `DEFAULT_OUTPUT_DIR`: Default output directory (default: `"."`)
+- `REVIEW_KEY`: Commit ID the reviews are filed under (`--key-by`): `"commit"` (default, the reviewed commit) or `"distro"` (the commit named by the `distro-commit` tag; see README "Distro-keyed reviews")
 - `DEBUG_DUMP_DIR`: Directory for debug dumps (default: `"debug_dumps"`)
 
 ## Example Configurations

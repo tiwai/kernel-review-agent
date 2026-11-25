@@ -7,9 +7,16 @@ List the reviews that still have open findings, i.e. the ones
 Only the small review-inline.json (or the '[Finding N — ...]' headers of an
 old review-inline.txt) is read, no git or LLM access.
 
+The output dir may be keyed by the reviewed commit (default) or by the distro
+commit (agent option --key-by distro; the reviewed commit is then stored as
+"tree-commit").  Directory names are always the primary ID.
+
 Usage:
   list-open-reviews [output-dir]            # one "<sha> <open>/<total>" per line
   list-open-reviews --sha-only [output-dir] # just the commit hashes
+  list-open-reviews --tree-ids ...          # print the tree-commit (the commit of
+                                            # the reviewed tree) instead of the
+                                            # primary ID, if the review has one
   list-open-reviews --status not-fixed ...  # only count/list these statuses
   list-open-reviews --count ...             # only print the number of reviews
   list-open-reviews --list FILE output-dir  # only check the commits in FILE
@@ -17,7 +24,11 @@ Usage:
 FILE is a commit list, e.g. db/branches/SLE12-SP5/list: one commit per line,
 the full hash first, optionally followed by the subject.  Blank lines and
 '#' comments are ignored.  --list may be given several times.  With a list
-only the listed commits are looked up (no directory scan).
+only the listed commits are looked up (no directory scan).  Listed commits
+may be primary IDs or, for a distro-keyed dir, IDs of the reviewed tree: the
+latter are mapped through --ksexp-db (or $KSEXP_DB; kernel-source-expand-id
+database) or, without it, through the tree-commit of the review-metadata.json
+files (scanned once, only when needed).
 
 The output dir defaults to config.DEFAULT_OUTPUT_DIR.  Hashes can be fed to
 the agent, e.g.:
@@ -71,9 +82,60 @@ def review_dirs(output_dir):
                 yield e.name, e.path
 
 
-def listed_dirs(output_dir, list_files):
+def tree_commit_of(commit_dir):
+    """tree-commit of a review (None if keyed by the commit itself)"""
+    for name in ('review-metadata.json', 'review-inline.json'):
+        try:
+            with open(os.path.join(commit_dir, name)) as f:
+                v = json.load(f).get('tree-commit')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if v:
+            return v
+    return None
+
+
+class DirLookup:
+    """Review dir of a listed commit, by primary ID or by tree-commit"""
+
+    def __init__(self, output_dir, ksexp_db=None):
+        self.output_dir = output_dir
+        self.db = None
+        if ksexp_db:
+            import sqlite3
+            try:
+                self.db = sqlite3.connect(f"file:{ksexp_db}?mode=ro", uri=True)
+            except sqlite3.Error as e:
+                sys.exit(f"Error: {ksexp_db}: {e}")
+        self.by_tree = None     # lazily scanned {tree-commit: dir}
+
+    def _dir(self, sha):
+        path = os.path.join(self.output_dir, sha[:2], sha)
+        return path if os.path.isdir(path) else None
+
+    def find(self, sha):
+        path = self._dir(sha)
+        if path:
+            return sha, path
+        if self.db:
+            row = self.db.execute("SELECT src_id FROM commits WHERE exp_id = ?",
+                                  (sha,)).fetchone()
+            if row and self._dir(row[0]):
+                return row[0], self._dir(row[0])
+        if self.by_tree is None:
+            self.by_tree = {}
+            for name, p in review_dirs(self.output_dir):
+                t = tree_commit_of(p)
+                if t:
+                    self.by_tree[t] = (name, p)
+        return self.by_tree.get(sha, (None, None))
+
+
+def listed_dirs(output_dir, list_files, ksexp_db=None):
     """Review dirs of the commits in the list files (in list order, no dups)"""
+    lookup = DirLookup(output_dir, ksexp_db)
     seen = set()
+    done = set()    # resolved review IDs
     for lf in list_files:
         try:
             with open(lf) as f:
@@ -86,9 +148,10 @@ def listed_dirs(output_dir, list_files):
             if not SHA_RE.fullmatch(sha) or sha in seen:
                 continue
             seen.add(sha)
-            path = os.path.join(output_dir, sha[:2], sha)
-            if os.path.isdir(path):
-                yield sha, path
+            name, path = lookup.find(sha)
+            if path and name not in done:
+                done.add(name)      # the same review may be listed under both IDs
+                yield name, path
 
 
 def main():
@@ -97,6 +160,12 @@ def main():
     ap.add_argument('--list', action='append', metavar='FILE',
                     help="only check the commits listed in FILE (repeatable)")
     ap.add_argument('--sha-only', action='store_true', help="print only commit hashes")
+    ap.add_argument('--tree-ids', action='store_true',
+                    help="print the tree-commit of a review (the commit of the reviewed "
+                         "tree) instead of its primary ID, when it has one")
+    ap.add_argument('--ksexp-db', default=os.environ.get('KSEXP_DB'),
+                    help="kernel-source-expand-id database mapping tree commits of "
+                         "--list to primary IDs (default: $KSEXP_DB)")
     ap.add_argument('--count', action='store_true', help="print only the number of reviews")
     ap.add_argument('--status', action='append',
                     choices=['not-fixed', 'fixed-upstream'],
@@ -112,7 +181,7 @@ def main():
     wanted = set(args.status or ['not-fixed', 'fixed-upstream'])
 
     n = 0
-    dirs = listed_dirs(out_dir, args.list) if args.list else review_dirs(out_dir)
+    dirs = listed_dirs(out_dir, args.list, args.ksexp_db) if args.list else review_dirs(out_dir)
     for sha, path in dirs:
         statuses = finding_statuses(path)
         if not statuses:
@@ -123,7 +192,8 @@ def main():
         n += 1
         if args.count:
             continue
-        print(sha if args.sha_only else f"{sha} {open_n}/{len(statuses)}")
+        shown = (tree_commit_of(path) or sha) if args.tree_ids else sha
+        print(shown if args.sha_only else f"{shown} {open_n}/{len(statuses)}")
     if args.count:
         print(n)
 
