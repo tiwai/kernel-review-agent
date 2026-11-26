@@ -13,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from analysis.fix_checker import FixChecker, normalize_branch
+from git_integration import resolve_branch_ref
 from output.fix_info import summarize_future_fixes
 from output.json_formatter import JSONReportFormatter
 
@@ -75,6 +76,39 @@ class FixCheckerTest(unittest.TestCase):
         self.assertEqual(normalize_branch('SL-1'), 'origin/SL-1')
         self.assertEqual(normalize_branch('origin/SL-1'), 'origin/SL-1')
         self.assertIsNone(normalize_branch(None))
+
+    def test_resolve_branch_ref(self):
+        git(self.down, 'update-ref', 'refs/remotes/origin/only-remote', 'HEAD')
+        git(self.down, 'branch', 'only-local')
+        git(self.down, 'branch', 'both')
+        git(self.down, 'update-ref', 'refs/remotes/origin/both', 'HEAD')
+        r = lambda n: resolve_branch_ref(self.down, n)
+        self.assertEqual(r('only-local'), 'only-local')          # as given
+        self.assertEqual(r('only-remote'), 'origin/only-remote')  # origin/ fallback
+        self.assertEqual(r('both'), 'both')                       # as given wins
+        self.assertEqual(r('origin/both'), 'origin/both')
+        self.assertEqual(r('refs/remotes/origin/both'), 'origin/both')
+        self.assertIsNone(r('missing'))
+        self.assertIsNone(r(None))
+
+    def test_checker_with_plain_local_branch(self):
+        fix = commit_file(self.down, 'a.c', 'fixed\n', f'fix it\n\nFixes: {self.down_bug[:12]}')
+        git(self.down, 'branch', 'testing')          # no origin/testing at all
+        self.set_origin(self.up)
+        c = self.checker('testing')
+        self.assertEqual(c.branch, 'testing')
+        llm = FakeLLM(f'FIXES: {{"1": ["{fix[:12]}"]}}')
+        c.check(llm, self.commit, self.findings, self.up_bug)
+        self.assertEqual(self.findings[0]['fix-status'], 'fixed')
+        self.assertEqual(self.findings[0]['future-fix'], f'{fix[:12]} (testing)')
+
+    def test_branch_unresolved_falls_back_to_origin_name(self):
+        c = self.checker('nope')
+        self.assertEqual(c.branch, 'origin/nope')     # reported as unavailable, as before
+        self.assertEqual(c.heads()['downstream'], None)
+        self.set_origin(self.down, 'nope')            # appears later: picked up
+        self.assertEqual(c.branch, 'origin/nope')
+        self.assertIsNotNone(c.heads()['downstream'])
 
     def test_fixed_on_target_branch(self):
         fix = commit_file(self.down, 'a.c', 'fixed\n', f'fix it\n\nFixes: {self.down_bug[:12]}')

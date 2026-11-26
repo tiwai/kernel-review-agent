@@ -814,8 +814,9 @@ Examples:
         "--target-branch",
         default=os.environ.get('TARGET') or config.TARGET_BRANCH,
         metavar="BRANCH",
-        help="Target branch of the reviewed commits; origin/BRANCH of the current repository "
-             "is searched for later fixes of the findings (default: $TARGET)"
+        help="Target branch of the reviewed commits; BRANCH of the current repository "
+             "(or origin/BRANCH if there is no such branch) is searched for later fixes "
+             "of the findings (default: $TARGET)"
     )
 
     parser.add_argument(
@@ -823,7 +824,7 @@ Examples:
         action=argparse.BooleanOptionalAction,
         default=config.FIX_CHECK,
         help="Check whether the findings were already fixed by a later commit on "
-             "origin/<target branch> or upstream and set fix-status/future-fix (default: on)"
+             "the target branch or upstream and set fix-status/future-fix (default: on)"
     )
 
     parser.add_argument(

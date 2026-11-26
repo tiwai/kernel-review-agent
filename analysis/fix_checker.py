@@ -17,7 +17,7 @@ import re
 import subprocess
 from typing import Dict, List, Optional, Tuple
 
-from git_integration import git_ref_for_commit
+from git_integration import git_ref_for_commit, resolve_branch_ref
 from output.fix_info import FIX_STATUS_KEY, FUTURE_FIX_KEY, summarize_future_fixes  # noqa: F401
 import config
 
@@ -62,11 +62,26 @@ class FixChecker:
     ):
         self.key_by = key_by
         self.downstream_dir = downstream_dir or '.'
-        self.branch = normalize_branch(target_branch)
+        self._target_branch = target_branch
+        self._branch = None
         self.upstream_dir = upstream_dir
         self.upstream_ref = upstream_ref
         self.verbose = verbose
         self.debug = debug
+
+    @property
+    def branch(self) -> Optional[str]:
+        """Ref of the target branch: the name as given if the repository has it, else
+        origin/<name>.  Without either, origin/<name> (reported as unavailable)."""
+        if self._branch:
+            return self._branch
+        if not self._target_branch:
+            return None
+        ref = resolve_branch_ref(self.downstream_dir, self._target_branch)
+        if ref:
+            self._branch = ref      # only cache a hit; the branch may appear later
+            return ref
+        return normalize_branch(self._target_branch)
 
     # ------------------------------------------------------------------ git
 
