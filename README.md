@@ -275,7 +275,24 @@ the reviewed commit only as `tree-commit` (`Tree-commit:` in review-inline.txt),
 later-fix IDs (`future-fix`) are given as distro commits too.  A commit without
 a distro-commit tag fails in this mode.
 
-`--refresh-fix-status` and `--reverify-update` accept either ID.
+In this mode the commits to review are given as **distro commits**: IDs, refs and
+ranges (and `--list` entries) of the patch repository (`--patch-repo`), e.g.
+`abc123..origin/SL-16.0`.  `--target-branch` is mandatory: the distro commits are
+mapped, through their `suse-commit:` tag, to the commits of that branch of the
+current (expanded) tree, given as is or as `origin/<name>` if there is no such
+branch.  Distro commits without a commit there (merges, spec/script changes, other
+branches) are skipped with a note when they come from a range, and are an error when
+named explicitly.  The scan of the branch stops once all commits are found, so
+unmapped ones make it read the whole branch (about 20-30 s for SL-16.0).
+
+```bash
+cd ~/kernel/suse/expand/kernel
+kernel_review_agent.py --key-by distro --target-branch origin/SL-16.0 \
+    --patch-repo ~/kernel/suse/kernel-source <old>..origin/SL-16.0 --output-dir db/model
+```
+
+`--refresh-fix-status` and `--reverify-update` take distro commits as well (existing
+reviews are found directly, without the tree).
 
 ```bash
 # Convert an existing database (the source is only read)

@@ -81,7 +81,7 @@ def setup_module_path():
 setup_module_path()
 
 import config
-from git_integration import CommitExtractor, MultiRepoExtractor
+from git_integration import CommitExtractor, MultiRepoExtractor, DistroResolver
 from llm_integration import create_llm_client, get_provider_from_args, ToolEnabledClient
 from prompt_management import PromptLoader, SubsystemMatcher
 from prompt_management.prompt_set_mapper import PromptSetMapper
@@ -102,6 +102,43 @@ def thinking_kwargs(args) -> dict:
     return kwargs
 
 
+def expand_commit_args(args, git, need_tree=True):
+    """Commit arguments (IDs, refs, ranges) -> list of commits to process.
+
+    --key-by commit: commits of the current repository (git rev-list for ranges).
+    --key-by distro: the arguments are refs/ranges of the patch repository; with
+    need_tree the distro commits are mapped to the commits of the target branch of
+    the current (expanded) tree and those are returned (distro commits without a
+    tree commit are skipped, or an error if named explicitly), otherwise the distro
+    commits themselves.
+    """
+    out = []
+    if args.key_by != 'distro':
+        for commit_arg in args.commit:
+            out.extend(git.expand_range(commit_arg))
+        return out
+    resolver = args.distro_resolver
+    skipped = []
+    for commit_arg in args.commit:
+        ids, is_range = resolver.expand(commit_arg)
+        if not need_tree:
+            out.extend(ids)
+            continue
+        mapping, missing = resolver.to_tree(ids)
+        if missing and not is_range:
+            raise ValueError(f"{missing[0][:12]} has no commit on {resolver.tree_ref()} "
+                             "of this tree (no matching suse-commit tag)")
+        skipped.extend(missing)
+        out.extend(mapping[i] for i in ids if i in mapping)
+    if skipped:
+        print(f"Skipped {len(skipped)} distro commit(s) without a commit on "
+              f"{resolver.tree_ref()} (merges, other branches, ...)")
+        if args.verbose:
+            for i in skipped:
+                print(f"  {i}")
+    return out
+
+
 def locate_review(args, git, ref):
     """(review dir, commit or None) of an existing review for ref.
 
@@ -117,6 +154,12 @@ def locate_review(args, git, ref):
             except Exception:
                 commit = None
             return d, commit
+    if args.key_by == 'distro' and re.fullmatch(r'[0-9a-f]{40}', ref):
+        # a distro commit without a review (yet): needs its commit in the tree
+        mapping, _ = args.distro_resolver.to_tree([ref])
+        if ref not in mapping:
+            raise ValueError(f"{ref[:12]} has no commit on {args.distro_resolver.tree_ref()}")
+        ref = mapping[ref]
     commit = git.get_commit(ref)
     resolve_review_id(commit, args.key_by)
     return review_dir(args.output_dir, commit), commit
@@ -157,13 +200,11 @@ def run_refresh_fix_status(args, git, llm, upstream_repo_extractor):
         return 1
 
     if args.commit:
-        shas = []
-        for commit_arg in args.commit:
-            try:
-                shas.extend(git.expand_range(commit_arg))
-            except Exception as e:
-                print(f"Error: Invalid commit or range: {commit_arg}: {e}", file=sys.stderr)
-                return 1
+        try:
+            shas = expand_commit_args(args, git, need_tree=False)
+        except Exception as e:
+            print(f"Error: Invalid commit or range: {e}", file=sys.stderr)
+            return 1
         dirs = []
         for sha in shas:
             try:
@@ -761,7 +802,10 @@ Examples:
         help="Commit ID the reviews are filed under: 'commit' (the reviewed commit, "
              "default) or 'distro' (the commit named by its distro-commit tag, e.g. "
              "the kernel-source.git commit of an expanded SUSE tree; the reviewed "
-             f"commit's own ID is kept as tree-commit) (default: {config.REVIEW_KEY})"
+             "commit's own ID is kept as tree-commit).  In distro mode the commit "
+             "arguments and --list entries are IDs/ranges of the patch repository "
+             "(--patch-repo), mapped to the commits of --target-branch of this tree, "
+             f"which is mandatory (default: {config.REVIEW_KEY})"
     )
 
     parser.add_argument(
@@ -1091,6 +1135,26 @@ Examples:
         temp_git = CommitExtractor(verbose=args.verbose)
         if not temp_git.is_git_repo():
             print("Error: Must run in a git repository", file=sys.stderr)
+            return 1
+
+    # --key-by distro: the commits are given as distro commits of the patch repository
+    # and mapped to the commits of the target branch of this tree
+    args.distro_resolver = None
+    if args.key_by == 'distro' and not args.reverify and not args.patch:
+        patch_repo = args.patch_repo or config.PATCH_REPO
+        if not args.target_branch:
+            print("Error: --key-by distro needs --target-branch (or $TARGET) to map the "
+                  "distro commits to the commits of this tree", file=sys.stderr)
+            return 1
+        if not patch_repo:
+            print("Error: --key-by distro needs the patch repository (--patch-repo) "
+                  "that the commits are taken from", file=sys.stderr)
+            return 1
+        args.distro_resolver = DistroResolver(os.getcwd(), patch_repo, args.target_branch)
+        try:
+            args.distro_resolver.tree_ref()
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
             return 1
 
     # Show debug info if enabled
@@ -1582,15 +1646,11 @@ Examples:
     # Re-verify-update mode: re-verify and prune findings from existing review-inline.json files
     if args.reverify_update:
         # Expand commits (same as normal commit processing)
-        commits = []
-        for commit_arg in args.commit:
-            try:
-                expanded = git.expand_range(commit_arg)
-                commits.extend(expanded)
-            except Exception as e:
-                print(f"Error: Invalid commit or range: {commit_arg}", file=sys.stderr)
-                print(f"Details: {e}", file=sys.stderr)
-                return 1
+        try:
+            commits = expand_commit_args(args, git, need_tree=False)
+        except Exception as e:
+            print(f"Error: Invalid commit or range: {e}", file=sys.stderr)
+            return 1
 
         if args.verbose:
             print(f"Re-verify-update mode: processing {len(commits)} commit(s)...\n")
@@ -1774,15 +1834,11 @@ Examples:
             print(f"Processing {total_items} patch file(s)...\n")
     else:
         # Commit mode: expand all commit arguments
-        commits = []
-        for commit_arg in args.commit:
-            try:
-                expanded = git.expand_range(commit_arg)
-                commits.extend(expanded)
-            except Exception as e:
-                print(f"Error: Invalid commit or range: {commit_arg}", file=sys.stderr)
-                print(f"Details: {e}", file=sys.stderr)
-                return 1
+        try:
+            commits = expand_commit_args(args, git, need_tree=True)
+        except Exception as e:
+            print(f"Error: Invalid commit or range: {e}", file=sys.stderr)
+            return 1
 
         items_to_process = commits
         total_items = len(commits)
