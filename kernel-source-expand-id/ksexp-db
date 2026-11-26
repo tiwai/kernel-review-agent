@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""ksexp-db: map commit IDs between SUSE kernel-source.git and the expanded
+kernel tree, remembering the first (base-most) branch of each commit.
+
+Every commit of the expanded tree that comes from kernel-source.git carries a
+"suse-commit: <ID>" trailer.  The mapping is built from those trailers.
+"""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+
+DEF_EXP_REPO = "~/kernel/suse/expand/kernel"
+DEF_SRC_REPO = "~/kernel/suse/kernel-source"
+DEF_DB = "ksexp.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS commits (
+  exp_id TEXT PRIMARY KEY,
+  src_id TEXT NOT NULL,
+  branch TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS commits_src ON commits(src_id);
+CREATE INDEX IF NOT EXISTS commits_branch ON commits(branch);
+CREATE TABLE IF NOT EXISTS branches (
+  name TEXT PRIMARY KEY,
+  ord  INTEGER NOT NULL,
+  head TEXT
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+
+def git(repo, *args, check=True):
+    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if check and p.returncode:
+        raise SystemExit("git %s failed: %s" % (" ".join(args), p.stderr.strip()))
+    return p
+
+
+def open_db(path, must_exist=True):
+    if must_exist and not os.path.exists(path):
+        raise SystemExit("database %s not found (run init first)" % path)
+    db = sqlite3.connect(path)
+    db.executescript(SCHEMA)
+    return db
+
+
+def meta_get(db, key, default=None):
+    r = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return r[0] if r else default
+
+
+def meta_set(db, key, value):
+    db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, value))
+
+
+# git's trailer parser misses "suse-commit:" lines placed right after the subject,
+# so parse the message ourselves
+SUSE_RE = re.compile(r"^suse-commit:[ \t]*([0-9a-f]{40})[ \t]*$", re.M)
+
+
+def read_records(f):
+    """Yield \\x01-separated records from a text stream."""
+    buf = ""
+    while True:
+        chunk = f.read(1 << 20)
+        if not chunk:
+            break
+        buf += chunk
+        *recs, buf = buf.split("\x01")
+        yield from recs
+    yield buf
+
+
+def scan_branch(db, name, rebuild=False):
+    """Scan one branch of the expanded tree; return number of new entries."""
+    repo = meta_get(db, "exp_repo")
+    ref = "%s/%s" % (meta_get(db, "remote"), name)
+    p = git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}", check=False)
+    if p.returncode:
+        print("warning: %s not found in %s, skipped" % (ref, repo), file=sys.stderr)
+        return 0
+    new = p.stdout.strip()
+    old = db.execute("SELECT head FROM branches WHERE name=?", (name,)).fetchone()[0]
+    if old == new:
+        return 0
+    rng = [new]
+    if old and not rebuild:
+        if git(repo, "merge-base", "--is-ancestor", old, new, check=False).returncode == 0:
+            rng.append("^" + old)
+    cmd = ["git", "-C", repo, "log", "--grep=^suse-commit: ",
+           "--format=%x01%H%n%B", *rng]
+    before = db.total_changes
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True,
+                          encoding="utf-8", errors="replace") as proc:
+        batch = []
+        for rec in read_records(proc.stdout):
+            exp, _, body = rec.partition("\n")
+            m = SUSE_RE.search(body)
+            if exp and m:
+                batch.append((exp.strip(), m.group(1), name))
+            if len(batch) >= 50000:
+                db.executemany("INSERT OR IGNORE INTO commits VALUES (?,?,?)", batch)
+                batch = []
+        db.executemany("INSERT OR IGNORE INTO commits VALUES (?,?,?)", batch)
+    if proc.returncode:
+        db.rollback()
+        raise SystemExit("git log failed for %s" % ref)
+    db.execute("UPDATE branches SET head=? WHERE name=?", (new, name))
+    db.commit()
+    return db.total_changes - before - 1  # minus the head update
+
+
+def scan(db, only=None, rebuild=False):
+    rows = db.execute("SELECT name FROM branches ORDER BY ord").fetchall()
+    for (name,) in rows:
+        if only and name not in only:
+            continue
+        n = scan_branch(db, name, rebuild)
+        print("%-24s %d new" % (name, n))
+
+
+def cmd_init(a):
+    if os.path.exists(a.db):
+        raise SystemExit("%s already exists" % a.db)
+    db = open_db(a.db, must_exist=False)
+    meta_set(db, "exp_repo", os.path.expanduser(a.exp_repo))
+    meta_set(db, "src_repo", os.path.expanduser(a.src_repo))
+    meta_set(db, "remote", a.remote)
+    for i, b in enumerate(dict.fromkeys(a.branches)):
+        db.execute("INSERT INTO branches VALUES (?,?,NULL)", (b, i))
+    db.commit()
+    scan(db)
+
+
+def cmd_update(a):
+    db = open_db(a.db)
+    scan(db, set(a.branches))
+
+
+def cmd_add_branch(a):
+    db = open_db(a.db)
+    existing = [r[0] for r in db.execute("SELECT name FROM branches ORDER BY ord")]
+    new = [b for b in dict.fromkeys(a.branches) if b not in existing]
+    if a.before:
+        if a.before not in existing:
+            raise SystemExit("unknown branch %s" % a.before)
+        i = existing.index(a.before)
+        order = existing[:i] + new + existing[i:]
+    else:
+        order = existing + new
+    for i, b in enumerate(order):
+        db.execute("INSERT OR IGNORE INTO branches VALUES (?,?,NULL)", (b, i))
+        db.execute("UPDATE branches SET ord=? WHERE name=?", (i, b))
+    db.commit()
+    if a.before:
+        print("note: commits already attributed are not moved; use 'rebuild' "
+              "to re-attribute", file=sys.stderr)
+    scan(db, set(new))
+
+
+def cmd_rebuild(a):
+    db = open_db(a.db)
+    db.execute("DELETE FROM commits")
+    db.execute("UPDATE branches SET head=NULL")
+    db.commit()
+    scan(db, rebuild=True)
+
+
+def resolve(repo, rev):
+    p = git(repo, "rev-parse", "--verify", "-q", rev + "^{commit}", check=False)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def lookup(db, col, ident):
+    if len(ident) == 40:
+        return db.execute("SELECT exp_id,src_id,branch FROM commits WHERE %s=?" % col,
+                          (ident,)).fetchall()
+    return db.execute("SELECT exp_id,src_id,branch FROM commits WHERE %s>=? AND %s<?"
+                      % (col, col), (ident, ident + "g")).fetchall()
+
+
+def cmd_query(a):
+    db = open_db(a.db)
+    cols = {"exp": ["exp_id"], "src": ["src_id"]}.get(a.dir, ["exp_id", "src_id"])
+    out, rc = [], 0
+    for ident in a.ids:
+        ident = ident.lower()
+        found = []
+        for col in cols:
+            found += lookup(db, col, ident)
+            if not found:
+                repo = meta_get(db, "exp_repo" if col == "exp_id" else "src_repo")
+                full = resolve(repo, ident)
+                if full:
+                    found += lookup(db, col, full)
+        found = list(dict.fromkeys(found))
+        if not found:
+            print("%s: not found" % ident, file=sys.stderr)
+            rc = 1
+        out += found
+    for exp, src, br in out:
+        if a.only:
+            print({"exp": exp, "src": src, "branch": br}[a.only])
+        elif a.fmt == "json":
+            print(json.dumps({"exp_id": exp, "src_id": src, "branch": br}))
+        else:
+            print("%s\t%s\t%s" % (exp, src, br) if a.fmt == "tsv"
+                  else "exp=%s src=%s branch=%s" % (exp, src, br))
+    sys.exit(rc)
+
+
+def convert_one(db, ident, cols):
+    """Return the counterpart ID of ident (or None); cols: columns to try."""
+    for col in cols:
+        found = lookup(db, col, ident)
+        if not found:
+            repo = meta_get(db, "exp_repo" if col == "exp_id" else "src_repo")
+            full = resolve(repo, ident)
+            if full:
+                found = lookup(db, col, full)
+        if found:
+            exp, src, _ = found[0]
+            return src if col == "exp_id" else exp
+    return None
+
+
+def cmd_convert(a):
+    """Bulk conversion: one ID per line on stdin -> one ID per line on stdout."""
+    db = open_db(a.db)
+    cols = {"exp": ["exp_id"], "src": ["src_id"]}.get(a.dir, ["exp_id", "src_id"])
+    rc = 0
+    for line in sys.stdin:
+        ident = line.strip().lower()
+        if not ident:
+            print()
+            continue
+        res = convert_one(db, ident, cols)
+        if res is None:
+            print("%s: not found" % ident, file=sys.stderr)
+            rc = 1
+            res = ident if a.keep else ""
+        print(res)
+    sys.stdout.flush()
+    sys.exit(rc)
+
+
+def cmd_branches(a):
+    db = open_db(a.db)
+    q = ("SELECT b.ord,b.name,b.head,(SELECT count(*) FROM commits c WHERE c.branch=b.name)"
+         " FROM branches b ORDER BY b.ord")
+    for o, n, h, c in db.execute(q):
+        print("%2d %-24s %-12s %d commits" % (o, n, (h or "-")[:12], c))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("-d", "--db", default=os.environ.get("KSEXP_DB", DEF_DB))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="create DB and scan; branches in base-first order")
+    p.add_argument("--exp-repo", default=DEF_EXP_REPO)
+    p.add_argument("--src-repo", default=DEF_SRC_REPO)
+    p.add_argument("--remote", default="origin")
+    p.add_argument("branches", nargs="+", metavar="BRANCH")
+    p.set_defaults(f=cmd_init)
+
+    p = sub.add_parser("update", help="incremental update")
+    p.add_argument("branches", nargs="*", metavar="BRANCH")
+    p.set_defaults(f=cmd_update)
+
+    p = sub.add_parser("add-branch", help="track more branches")
+    p.add_argument("--before", metavar="BRANCH")
+    p.add_argument("branches", nargs="+", metavar="BRANCH")
+    p.set_defaults(f=cmd_add_branch)
+
+    p = sub.add_parser("rebuild", help="drop all entries and rescan")
+    p.set_defaults(f=cmd_rebuild)
+
+    p = sub.add_parser("query", help="look up commit IDs (full or abbreviated)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--exp", dest="dir", action="store_const", const="exp",
+                   help="IDs are expanded-tree commits")
+    g.add_argument("--src", dest="dir", action="store_const", const="src",
+                   help="IDs are kernel-source commits")
+    p.add_argument("--only", choices=["exp", "src", "branch"],
+                   help="print only the expanded ID, kernel-source ID or branch")
+    p.add_argument("--branch", dest="only", action="store_const", const="branch",
+                   help="same as --only branch")
+    p.add_argument("--format", dest="fmt", choices=["text", "tsv", "json"], default="text")
+    p.add_argument("ids", nargs="+", metavar="ID")
+    p.set_defaults(f=cmd_query, dir=None)
+
+    p = sub.add_parser("convert", help="bulk-convert IDs from stdin to stdout "
+                       "(one per line, output lines match input lines)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--exp", dest="dir", action="store_const", const="exp",
+                   help="input IDs are expanded-tree commits (output kernel-source IDs)")
+    g.add_argument("--src", dest="dir", action="store_const", const="src",
+                   help="input IDs are kernel-source commits (output expanded IDs)")
+    p.add_argument("--keep", action="store_true",
+                   help="echo the input ID on a miss instead of an empty line")
+    p.set_defaults(f=cmd_convert, dir=None)
+
+    p = sub.add_parser("branches", help="list tracked branches")
+    p.set_defaults(f=cmd_branches)
+
+    a = ap.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()
