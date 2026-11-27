@@ -49,3 +49,36 @@ def test_strategy0_ignores_context_evidence():
     # Evidence is in neither diff; must not short-circuit to downstream-only (False)
     # via the "unmatched evidence" rule; identical diffs then count as upstream.
     assert uv._finding_exists_in_upstream(finding, up, down) is True
+
+
+def _uv():
+    uv = UpstreamVerifier.__new__(UpstreamVerifier)
+    uv.debug = False
+    uv.verbose = False
+    uv.llm = None
+    return uv
+
+
+SHIFTED = DIFF.replace('@@ -10,3 +10,4 @@', '@@ -42,3 +42,4 @@')
+SHORT_DIFF = DIFF + "+\tif (ret)\n+\t\treturn ret;\n"
+
+
+def test_identical_body_different_offsets_is_upstream():
+    finding = {'evidence': '+\t\tnft_trans_release_done(trans);'}
+    up = SimpleNamespace(diff=SHIFTED, files=['a.c'])
+    down = SimpleNamespace(diff=DIFF, files=['a.c'])
+    assert _uv()._finding_exists_in_upstream(finding, up, down) is True
+
+
+def test_short_evidence_line_present_in_upstream():
+    finding = {'evidence': 'if (ret)\nnft_trans_release_done(trans);'}
+    up = SimpleNamespace(diff=SHORT_DIFF + "+\tx++;\n", files=['a.c'])
+    down = SimpleNamespace(diff=SHORT_DIFF, files=['a.c'])
+    assert _uv()._finding_exists_in_upstream(finding, up, down) is True
+
+
+def test_evidence_with_diff_marker_and_missing_upstream_line():
+    finding = {'evidence': '+   nft_trans_release_done(trans);'}
+    up = SimpleNamespace(diff=DIFF.replace('+\t\tnft_trans_release_done(trans);\n', ''), files=['a.c'])
+    down = SimpleNamespace(diff=DIFF, files=['a.c'])
+    assert _uv()._finding_exists_in_upstream(finding, up, down) is False

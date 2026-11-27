@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""
+Fix up stored reviews whose findings were wrongly classified as
+"downstream-only" by the upstream verification (e.g. because short evidence
+lines such as "if (ret)" were never matched against the upstream diff).
+
+For every review with "findings-downstream-only" > 0 in review-inline.json the
+current UpstreamVerifier logic is re-run on the stored downstream diff
+(review-pre-verification.json) and the upstream commit (git show in the
+upstream repo, no network, no LLM).  Findings can only be *promoted* from
+downstream-only to present-in-upstream; nothing is ever demoted, so results
+that originally came from the LLM strategy are kept.
+
+Updated, only when something changed:
+  review-inline.json            upstream-verification counts, per-finding
+                                upstream_status (if present), generated summary
+  review-inline.txt             Findings-in-upstream / -downstream-only lines
+                                and the generated summary paragraph
+  review-pre-verification.json  per-finding upstream_status and the
+                                upstream_verification block
+verified-result.json is left alone (it carries its own verifier verdict).
+Reviews without review-pre-verification.json cannot be re-checked and are
+only counted.
+
+Usage:
+  reclassify-upstream [options] DIR...        # agent output dir(s), e.g. db/mglimmer
+  reclassify-upstream -n DIR...               # dry run, only report
+  reclassify-upstream --upstream-repo PATH .. # default: config UPSTREAM_LINUX_REPO
+
+A DIR holds <sha[:2]>/<sha>/ entries; a DIR that holds such agent dirs
+(e.g. db itself) is searched one level deeper as well.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import textwrap
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+try:
+    import openai  # noqa: F401
+except ImportError:  # the verifier module only needs it for importing
+    sys.modules['openai'] = MagicMock()
+
+from analysis.upstream_verifier import UpstreamVerifier  # noqa: E402
+
+SUMMARY_RE = re.compile(r'^This commit has (\d+) potential issues, (\d+) unique to '
+                        r'this downstream tree that should be reviewed\.$')
+DIFF_FILE_RE = re.compile(r'^diff --git a/(\S+) b/', re.M)
+LINE_WIDTH = 78  # output/formatter.py
+
+
+def load_json(path):
+    with open(path, encoding='utf-8') as f:
+        raw = f.read()
+    data = json.loads(raw)
+    fmt = dict(indent=2, ensure_ascii=False)
+    for kw in (dict(indent=2, ensure_ascii=False), dict(indent=2)):
+        if json.dumps(data, **kw) + '\n' == raw or json.dumps(data, **kw) == raw:
+            fmt = kw
+            break
+    return data, fmt, raw.endswith('\n')
+
+
+def save_json(path, data, fmt, newline):
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(data, **fmt) + ('\n' if newline else ''))
+    os.replace(tmp, path)
+
+
+def save_text(path, text):
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+class Reclassifier:
+    def __init__(self, repo, verbose):
+        self.repo = repo
+        self.verbose = verbose
+        self.cache = {}
+        self.verifier = UpstreamVerifier.__new__(UpstreamVerifier)
+        self.verifier.debug = False
+        self.verifier.verbose = False
+        self.verifier.llm = None
+
+    def upstream_diff(self, sha):
+        if sha not in self.cache:
+            r = subprocess.run(['git', '-C', self.repo, 'show', '--format=', sha],
+                               capture_output=True, text=True, errors='replace')
+            self.cache[sha] = r.stdout if r.returncode == 0 else ''
+        return self.cache[sha]
+
+    def promoted(self, pre, upstream_sha):
+        """Indexes of pre-verification findings that are present in upstream"""
+        diff = self.upstream_diff(upstream_sha)
+        if not diff:
+            return None
+        up = SimpleNamespace(diff=diff, files=sorted(set(DIFF_FILE_RE.findall(diff))))
+        down = SimpleNamespace(diff=pre.get('diff', ''), files=pre.get('files', []))
+        res = []
+        for i, f in enumerate(pre.get('findings', [])):
+            if f.get('upstream_status') == 'present_in_upstream':
+                continue
+            if self.verifier._finding_exists_in_upstream(f, up, down):
+                res.append(i)
+        return res
+
+    def process(self, d, dry_run):
+        """Returns 'changed', 'unchanged', 'no-pre', 'no-upstream' or 'skipped'"""
+        inline_path = os.path.join(d, 'review-inline.json')
+        pre_path = os.path.join(d, 'review-pre-verification.json')
+        try:
+            inline, ifmt, inl = load_json(inline_path)
+        except (OSError, ValueError):
+            return 'skipped'
+        uv = inline.get('upstream-verification') or {}
+        if not uv.get('findings-downstream-only'):
+            return 'skipped'
+        if not os.path.exists(pre_path):
+            return 'no-pre'
+        try:
+            pre, pfmt, pnl = load_json(pre_path)
+        except (OSError, ValueError):
+            return 'no-pre'
+        upstream_sha = uv.get('upstream-commit') or inline.get('upstream-commit')
+        idx = self.promoted(pre, upstream_sha) if upstream_sha else None
+        if idx is None:
+            return 'no-upstream'
+        n = min(len(idx), uv['findings-downstream-only'])
+        if n == 0:
+            return 'unchanged'
+        promoted_findings = [pre['findings'][i] for i in idx][:n]
+
+        old_down = uv['findings-downstream-only']
+        old_up = uv.get('findings-in-upstream', 0)
+        new_down, new_up = old_down - n, old_up + n
+
+        # --- review-inline.json
+        uv['findings-downstream-only'] = new_down
+        uv['findings-in-upstream'] = new_up
+        old_summary = inline.get('summary', '')
+        new_summary = None
+        m = SUMMARY_RE.match(old_summary)
+        if m:
+            count = m.group(1)
+            if new_down > 0:
+                new_summary = (f"This commit has {count} potential issues, "
+                               f"{new_down} unique to this downstream tree that should be reviewed.")
+            else:
+                new_summary = (f"This commit has {count} potential issues also present in "
+                               f"upstream. Consider reporting to upstream maintainers.")
+            inline['summary'] = new_summary
+        keys = {(f.get('message'), f.get('location')) for f in promoted_findings}
+        for f in inline.get('findings', []):
+            if 'upstream_status' in f and (f.get('message'), f.get('location')) in keys:
+                f['upstream_status'] = 'present_in_upstream'
+
+        # --- review-pre-verification.json
+        for f in promoted_findings:
+            f['upstream_status'] = 'present_in_upstream'
+        puv = pre.get('upstream_verification') or pre.get('suse_upstream_verification')
+        if isinstance(puv, dict):
+            self.fix_pre_block(puv, promoted_findings, n)
+
+        if self.verbose or dry_run:
+            print(f"{d}: {old_up}/{old_down} -> {new_up}/{new_down} (in-upstream/downstream-only)")
+        if dry_run:
+            return 'changed'
+
+        save_json(inline_path, inline, ifmt, inl)
+        save_json(pre_path, pre, pfmt, pnl)
+        self.fix_txt(os.path.join(d, 'review-inline.txt'), old_up, old_down,
+                     new_up, new_down, old_summary if new_summary else None, new_summary)
+        return 'changed'
+
+    @staticmethod
+    def fix_pre_block(block, promoted, n):
+        """Move the promoted findings in the (list or int based) pre-verification block"""
+        down_key = ('findings_only_downstream' if 'findings_only_downstream' in block
+                    else 'findings_downstream_only')
+        up = block.get('findings_in_upstream')
+        down = block.get(down_key)
+        if isinstance(up, list) and isinstance(down, list):
+            ids = {(f.get('message'), f.get('location')) for f in promoted}
+            moved = [f for f in down if isinstance(f, dict)
+                     and (f.get('message'), f.get('location')) in ids]
+            for f in moved:
+                f['upstream_status'] = 'present_in_upstream'
+            block['findings_in_upstream'] = up + moved
+            block[down_key] = [f for f in down if not any(f is x for x in moved)]
+        else:
+            if isinstance(up, int) or up is None:
+                block['findings_in_upstream'] = (up or 0) + n
+            if isinstance(down, int):
+                block[down_key] = max(0, down - n)
+
+    @staticmethod
+    def fix_txt(path, old_up, old_down, new_up, new_down, old_summary, new_summary):
+        try:
+            with open(path, encoding='utf-8') as f:
+                text = f.read()
+        except OSError:
+            return
+        orig = text
+        text = text.replace(f"Findings-in-upstream: {old_up}\n", f"Findings-in-upstream: {new_up}\n", 1)
+        text = text.replace(f"Findings-downstream-only: {old_down}\n",
+                            f"Findings-downstream-only: {new_down}\n", 1)
+        if old_summary and new_summary:
+            old = '\n'.join(textwrap.wrap(old_summary, width=LINE_WIDTH))
+            new = '\n'.join(textwrap.wrap(new_summary, width=LINE_WIDTH))
+            if old in text:
+                text = text.replace(old, new, 1)
+            else:
+                print(f"{path}: summary paragraph not found, left as is", file=sys.stderr)
+        if text != orig:
+            save_text(path, text)
+
+
+def review_dirs(roots):
+    seen = set()
+    for root in roots:
+        pats = [os.path.join(root, '??', '*'), os.path.join(root, '*', '??', '*')]
+        for pat in pats:
+            for d in sorted(glob.glob(pat)):
+                if (os.path.isdir(d) and re.fullmatch(r'[0-9a-f]{40}', os.path.basename(d))
+                        and d not in seen):
+                    seen.add(d)
+                    yield d
+
+
+def default_repo():
+    try:
+        import config
+        repo = getattr(config, 'UPSTREAM_LINUX_REPO', None)
+    except Exception:
+        repo = None
+    return os.path.expanduser(repo) if repo else None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    ap.add_argument('dirs', nargs='+', help='agent output dir(s)')
+    ap.add_argument('--upstream-repo', default=default_repo(),
+                    help='upstream Linux git repo (default: config UPSTREAM_LINUX_REPO)')
+    ap.add_argument('-n', '--dry-run', action='store_true', help='only report what would change')
+    ap.add_argument('-v', '--verbose', action='store_true', help='report every changed review')
+    args = ap.parse_args()
+    if not args.upstream_repo:
+        ap.error('no upstream repo: use --upstream-repo or set UPSTREAM_LINUX_REPO in ~/.config/kernel-review-agent/config.json')
+    args.upstream_repo = os.path.expanduser(args.upstream_repo)
+
+    rc = Reclassifier(args.upstream_repo, args.verbose)
+    stats = {}
+    for d in review_dirs(args.dirs):
+        r = rc.process(d, args.dry_run)
+        stats[r] = stats.get(r, 0) + 1
+    print(', '.join(f"{k}: {v}" for k, v in sorted(stats.items())) or 'no reviews found')
+    if args.dry_run:
+        print('(dry run, nothing written)')
+
+
+if __name__ == '__main__':
+    main()

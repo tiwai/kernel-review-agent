@@ -223,6 +223,15 @@ class UpstreamVerifier:
 
         return result
 
+    @staticmethod
+    def _diff_body_lines(diff: str, ordered: bool = False):
+        """Whitespace-normalized +/- lines of a diff (no file headers or hunk headers)."""
+        lines = [
+            ' '.join(l.split()) for l in diff.split('\n')
+            if l[:1] in ('+', '-') and not l.startswith(('+++', '---'))
+        ]
+        return lines if ordered else {l[1:].strip() for l in lines}
+
     def _finding_exists_in_upstream(
         self,
         finding: Dict,
@@ -246,6 +255,14 @@ class UpstreamVerifier:
         Returns:
             True if finding likely exists in upstream
         """
+        # Strategy -1: identical change bodies (only hunk offsets/index lines differ)
+        # cannot differ in the flaws they introduce.
+        down_body = self._diff_body_lines(downstream_commit.diff, ordered=True)
+        if down_body and down_body == self._diff_body_lines(upstream_commit.diff, ordered=True):
+            if self.debug:
+                print("Downstream and upstream change bodies are identical")
+            return True
+
         # Strategy 0: First check if the specific evidence from this finding exists in upstream
         evidence = finding.get('evidence', '')
         # Handle both string and list types for evidence (LLM might return either)
@@ -267,10 +284,15 @@ class UpstreamVerifier:
             # the upstream diff.  Lines quoting untouched surrounding code appear in
             # neither diff and say nothing about upstream.
             normalized_downstream = ' '.join(downstream_commit.diff.split())
-            evidence_code_lines = [
-                l for l in evidence_code_lines
-                if ' '.join(l.split()) in normalized_downstream
-            ]
+            kept = []
+            for l in evidence_code_lines:
+                if ' '.join(l.split()) in normalized_downstream:
+                    kept.append(l)
+                elif l[0] in '+-' and ' '.join(l[1:].split()) in normalized_downstream:
+                    # Evidence quoted with a diff marker ("+   if (x)")
+                    kept.append(l[1:].strip())
+            evidence_code_lines = kept
+            upstream_body_lines = self._diff_body_lines(upstream_commit.diff)
 
             # Check if ALL remaining evidence lines appear in upstream diff
             if evidence_code_lines:
@@ -281,7 +303,10 @@ class UpstreamVerifier:
                 for code_line in evidence_code_lines:
                     normalized_line = ' '.join(code_line.split())
 
-                    if len(normalized_line) > 10 and normalized_line in normalized_upstream:
+                    # Short lines ("goto out;", "if (ret)") match by substring too
+                    # easily, so require a whole diff line for them.
+                    if (normalized_line in normalized_upstream if len(normalized_line) > 10
+                            else normalized_line in upstream_body_lines):
                         matched_lines.append(code_line)
                         if self.debug:
                             print(f"Evidence found in upstream: {code_line[:60]}")
@@ -347,7 +372,8 @@ class UpstreamVerifier:
                         return False
 
             if len(common_lines) >= 2:
-                if self._has_use_after_free_pattern(downstream_commit.diff):
+                if (self._has_use_after_free_pattern(downstream_commit.diff)
+                        and not self._has_use_after_free_pattern(upstream_commit.diff)):
                     if self.verbose or self.debug:
                         print(f"[upstream] Potential use-after-free pattern detected in downstream")
                     return False
