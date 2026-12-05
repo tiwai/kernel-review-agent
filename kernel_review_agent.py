@@ -86,6 +86,8 @@ from llm_integration import create_llm_client, get_provider_from_args, ToolEnabl
 from prompt_management import PromptLoader, SubsystemMatcher
 from prompt_management.prompt_set_mapper import PromptSetMapper
 from analysis import ReviewWorkflow, HybridReviewWorkflow
+
+VERIFY_STEPS = {'verify', 'tools', 'skeptic', 'fixcheck'}
 from analysis.fix_checker import FixChecker
 from output import ReportFormatter, JSONReportFormatter, MetadataGenerator
 from output.review_key import (KEY_BY_CHOICES, resolve_review_id, review_dir, stored_ids,
@@ -438,6 +440,7 @@ def process_commit_worker(instance_id, work_queue, results_queue, args, host_res
                 verbose=args.verbose,
                 debug=args.debug,
                 skip_verification=args.skip_verification,
+                skip_steps=args.skip_verify_step,
                 upstream_verifier=None,  # TODO: pass if needed
                 enable_tools=True,
                 upstream_repo=upstream_repo_extractor,
@@ -453,6 +456,7 @@ def process_commit_worker(instance_id, work_queue, results_queue, args, host_res
                 verbose=args.verbose,
                 debug=args.debug,
                 skip_verification=args.skip_verification,
+                skip_steps=args.skip_verify_step,
                 upstream_verifier=None,
                 propose_fixes=args.propose_fixes,
                 max_tool_iterations=args.max_tool_iterations,
@@ -915,6 +919,16 @@ Examples:
     )
 
     parser.add_argument(
+        "--skip-verify-step",
+        action="append",
+        default=[],
+        metavar="STEP[,STEP...]",
+        help="Skip individual verification steps (repeatable, comma-separated). "
+             "Steps: verify (adversarial Task 3), tools (Phase 2 deep-dive), "
+             "skeptic (Phase 3 free-form skeptic pass), fixcheck (Phase 4 later-fix check)"
+    )
+
+    parser.add_argument(
         "--reverify",
         metavar="PATH",
         help="Re-verify findings from existing review-pre-verification.json file(s). "
@@ -1056,6 +1070,13 @@ Examples:
 
     args = parser.parse_args()
 
+    steps = {s.strip() for item in args.skip_verify_step for s in item.split(',') if s.strip()}
+    bad = steps - VERIFY_STEPS
+    if bad:
+        parser.error(f"unknown --skip-verify-step value(s): {', '.join(sorted(bad))} "
+                     f"(valid: {', '.join(sorted(VERIFY_STEPS))})")
+    args.skip_verify_step = steps
+
     # Redirect stdout and stderr to log file if requested
     if args.log_file:
         try:
@@ -1168,6 +1189,8 @@ Examples:
         print(f"  Debug: {args.debug}")
         print(f"  Save prompts: {args.save_prompts}")
         print(f"  Skip verification: {args.skip_verification}")
+        if args.skip_verify_step:
+            print(f"  Skip verify steps: {sorted(args.skip_verify_step)}")
         print(f"  Upstream review: {args.upstream_review}")
         print(f"  Output directory: {args.output_dir}")
         print()
@@ -1470,6 +1493,7 @@ Examples:
                 verbose=args.verbose,
                 debug=args.debug,
                 skip_verification=args.skip_verification,
+                skip_steps=args.skip_verify_step,
                 upstream_verifier=upstream_verifier,
                 enable_tools=True,
                 upstream_repo=upstream_repo_extractor,
@@ -1494,6 +1518,7 @@ Examples:
             verbose=args.verbose,
             debug=args.debug,
             skip_verification=args.skip_verification,
+            skip_steps=args.skip_verify_step,
             upstream_verifier=upstream_verifier,
             propose_fixes=args.propose_fixes,
             max_tool_iterations=args.max_tool_iterations,

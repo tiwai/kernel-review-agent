@@ -143,23 +143,31 @@ class HybridReviewWorkflow(ReviewWorkflow):
             return result
 
         # Phase 2: Tool-based deep-dive verification
-        if self.verbose:
-            print(f"\n=== Phase 2: Deep-dive Verification ({len(result.findings)} findings) ===")
+        verified_findings = result.findings
+        if 'tools' in self.skip_steps:
+            if self.verbose:
+                print("\n=== Phase 2: Skipped (--skip-verify-step tools) ===")
+        else:
+            if self.verbose:
+                print(f"\n=== Phase 2: Deep-dive Verification ({len(result.findings)} findings) ===")
 
-        pre_phase2_count = len(result.findings)
-        verified_findings = self._verify_findings_with_tools(commit, result.findings)
+            pre_phase2_count = len(result.findings)
+            verified_findings = self._verify_findings_with_tools(commit, result.findings)
 
-        # Update result with verified findings
-        result.findings = verified_findings
+            # Update result with verified findings
+            result.findings = verified_findings
 
-        # Keep summary consistent if Phase 2 changed the finding set
-        if len(verified_findings) != pre_phase2_count:
-            result.summary = self._generate_summary(
-                commit, verified_findings, result.upstream_verification
-            )
+            # Keep summary consistent if Phase 2 changed the finding set
+            if len(verified_findings) != pre_phase2_count:
+                result.summary = self._generate_summary(
+                    commit, verified_findings, result.upstream_verification
+                )
 
         # Phase 3: Free-form skeptic pass
-        if verified_findings:
+        if verified_findings and 'skeptic' in self.skip_steps:
+            if self.verbose:
+                print("\n=== Phase 3: Skipped (--skip-verify-step skeptic) ===")
+        elif verified_findings:
             if self.verbose:
                 print(f"\n=== Phase 3: Free-form Skeptic Pass ({len(verified_findings)} findings) ===")
 
@@ -199,7 +207,9 @@ class HybridReviewWorkflow(ReviewWorkflow):
         findings = result.findings
         if not findings:
             return
-        if not self.fix_checker:
+        if not self.fix_checker or 'fixcheck' in self.skip_steps:
+            if self.verbose and 'fixcheck' in self.skip_steps:
+                print("\n=== Phase 4: Skipped (--skip-verify-step fixcheck) ===")
             apply_default_fix_status(findings)
             return
         if self.verbose:
@@ -221,6 +231,12 @@ class HybridReviewWorkflow(ReviewWorkflow):
     def _post_verify_hook(self, commit: Commit, result) -> object:
         """Apply Phase 3 free-form skeptic pass after re-verification."""
         if not result.findings:
+            return result
+
+        if 'skeptic' in self.skip_steps:
+            if self.verbose:
+                print("\n=== Phase 3: Skipped (--skip-verify-step skeptic) ===")
+            self._check_later_fixes(commit, result)
             return result
 
         if self.verbose:

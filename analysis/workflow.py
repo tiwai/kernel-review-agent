@@ -60,7 +60,8 @@ class ReviewWorkflow:
         propose_fixes: bool = False,
         max_tool_iterations: int = None,
         stop_after: Optional[str] = None,
-        git_dir: str = '.'
+        git_dir: str = '.',
+        skip_steps=None
     ):
         """
         Initialize review workflow.
@@ -77,13 +78,17 @@ class ReviewWorkflow:
             max_tool_iterations: Max tool-call iterations per step (None = use config default)
             stop_after: Stop workflow after stage ('categorize', 'analyze', 'verify', or None for full)
             git_dir: Path to the git repository (used for file-existence checks)
+            skip_steps: Verification steps to skip ('verify', 'tools', 'skeptic', 'fixcheck')
         """
         self.llm = llm_client
         self.prompts = prompt_loader
         self.matcher = subsystem_matcher
         self.verbose = verbose
         self.debug = debug
-        self.skip_verification = skip_verification
+        self.skip_steps = set(skip_steps or ())
+        if skip_verification:
+            self.skip_steps.add('verify')
+        self.skip_verification = 'verify' in self.skip_steps
         self.upstream_verifier = upstream_verifier
         self.propose_fixes = propose_fixes
         self.max_tool_iterations = max_tool_iterations if max_tool_iterations is not None else config.MAX_TOOL_ITERATIONS

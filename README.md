@@ -492,6 +492,17 @@ python kernel_review_agent.py HEAD --skip-verification
 # - Be useful for initial quick scans
 ```
 
+To skip only some verification steps (e.g. the slow free-form skeptic pass):
+
+```bash
+python kernel_review_agent.py HEAD --skip-verify-step skeptic
+python kernel_review_agent.py HEAD --skip-verify-step skeptic,fixcheck
+```
+
+Steps: `verify` (adversarial Task 3; same as `--skip-verification`), `tools`
+(Phase 2 deep-dive), `skeptic` (Phase 3 free-form skeptic pass), `fixcheck`
+(Phase 4 later-fix check). The option is repeatable and accepts comma-separated lists.
+
 **When to use `--skip-verification`:**
 - Quick initial scans of large commit ranges
 - When verification step times out frequently
