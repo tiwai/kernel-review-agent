@@ -19,7 +19,8 @@ class MetadataGenerator:
         model_name: str = None,
         input_tokens: int = None,
         output_tokens: int = None,
-        backport_comparison=None
+        backport_comparison=None,
+        phase_times: Optional[Dict[str, float]] = None
     ) -> Dict:
         """
         Generate metadata JSON.
@@ -32,6 +33,7 @@ class MetadataGenerator:
             model_name: Optional LLM model name used for review
             input_tokens: Optional total input/prompt tokens used
             output_tokens: Optional total output/completion tokens used
+            phase_times: Optional wall-clock seconds per review step
 
         Returns:
             Metadata dictionary
@@ -62,6 +64,8 @@ class MetadataGenerator:
         # Include elapsed time if provided
         if elapsed_time is not None:
             metadata["review-time-seconds"] = round(elapsed_time, 2)
+        if phase_times:
+            metadata["phase-times"] = dict(phase_times)
 
         # Include model name if provided
         if model_name is not None:

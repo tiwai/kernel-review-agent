@@ -87,11 +87,56 @@ from prompt_management import PromptLoader, SubsystemMatcher
 from prompt_management.prompt_set_mapper import PromptSetMapper
 from analysis import ReviewWorkflow, HybridReviewWorkflow
 
-VERIFY_STEPS = {'verify', 'tools', 'skeptic', 'fixcheck'}
+VERIFY_STEPS = {'categorize', 'verify', 'tools', 'skeptic', 'fixcheck'}
+# Phase 2 specialized verifiers rarely change the outcome and are superseded by
+# the Phase 3 skeptic pass; enable them with --enable-verify-step tools
+DEFAULT_SKIP_STEPS = {'tools'}
 from analysis.fix_checker import FixChecker
 from output import ReportFormatter, JSONReportFormatter, MetadataGenerator
 from output.review_key import (KEY_BY_CHOICES, resolve_review_id, review_dir, stored_ids,
                                remap_findings)
+
+
+def _parse_steps(parser, items, option: str) -> set:
+    steps = {s.strip() for item in items for s in item.split(',') if s.strip()}
+    bad = steps - VERIFY_STEPS
+    if bad:
+        parser.error(f"unknown {option} value(s): {', '.join(sorted(bad))} "
+                     f"(valid: {', '.join(sorted(VERIFY_STEPS))})")
+    return steps
+
+
+def resolve_skip_steps(parser, skip_items, enable_items) -> set:
+    """Steps to skip: the defaults plus --skip-verify-step, minus --enable-verify-step"""
+    skip = _parse_steps(parser, skip_items, '--skip-verify-step')
+    enable = _parse_steps(parser, enable_items, '--enable-verify-step')
+    both = skip & enable
+    if both:
+        parser.error(f"step(s) both skipped and enabled: {', '.join(sorted(both))}")
+    return (DEFAULT_SKIP_STEPS | skip) - enable
+
+
+def save_pruned_findings(metadata_gen, commit, result, commit_dir: str) -> None:
+    """Write the findings discarded by the verification steps to review-pruned.json"""
+    pruned_path = os.path.join(commit_dir, 'review-pruned.json')
+    pruned = result.pruned_findings or []
+    if not pruned:
+        # Don't leave a stale file from an earlier review of this commit
+        if os.path.exists(pruned_path):
+            os.remove(pruned_path)
+        return
+    review_id = getattr(commit, 'review_id', None)
+    data = {
+        'commit': review_id or commit.sha,
+        'subject': commit.subject,
+        'original-count': len(result.pre_verification_findings or []),
+        'pruned-count': len(pruned),
+        'surviving-count': len(result.findings),
+        'pruned-findings': pruned,
+    }
+    if review_id:
+        data['tree-commit'] = commit.sha
+    metadata_gen.save_json(data, pruned_path)
 
 
 def thinking_kwargs(args) -> dict:
@@ -557,8 +602,10 @@ def process_commit_worker(instance_id, work_queue, results_queue, args, host_res
                         model_name=args.model,
                         input_tokens=result.input_tokens,
                         output_tokens=result.output_tokens,
-                        backport_comparison=result.backport_comparison
+                        backport_comparison=result.backport_comparison,
+                        phase_times=result.phase_times
                     )
+                    save_pruned_findings(metadata_gen, commit, result, commit_dir)
 
                     # Generate pre-verification metadata if we have pre-verification findings
                     # This saves all information needed to re-verify findings later
@@ -923,9 +970,19 @@ Examples:
         action="append",
         default=[],
         metavar="STEP[,STEP...]",
-        help="Skip individual verification steps (repeatable, comma-separated). "
-             "Steps: verify (adversarial Task 3), tools (Phase 2 deep-dive), "
+        help="Skip individual review steps (repeatable, comma-separated). "
+             "Steps: categorize (Task 1, the analysis numbers the changes itself), "
+             "verify (adversarial Task 3), tools (Phase 2 deep-dive, skipped by default), "
              "skeptic (Phase 3 free-form skeptic pass), fixcheck (Phase 4 later-fix check)"
+    )
+
+    parser.add_argument(
+        "--enable-verify-step",
+        action="append",
+        default=[],
+        metavar="STEP[,STEP...]",
+        help="Run review steps that are skipped by default (repeatable, comma-separated): "
+             + ", ".join(sorted(DEFAULT_SKIP_STEPS))
     )
 
     parser.add_argument(
@@ -1070,12 +1127,8 @@ Examples:
 
     args = parser.parse_args()
 
-    steps = {s.strip() for item in args.skip_verify_step for s in item.split(',') if s.strip()}
-    bad = steps - VERIFY_STEPS
-    if bad:
-        parser.error(f"unknown --skip-verify-step value(s): {', '.join(sorted(bad))} "
-                     f"(valid: {', '.join(sorted(VERIFY_STEPS))})")
-    args.skip_verify_step = steps
+    args.skip_verify_step = resolve_skip_steps(parser, args.skip_verify_step,
+                                               args.enable_verify_step)
 
     # Redirect stdout and stderr to log file if requested
     if args.log_file:
@@ -2304,8 +2357,10 @@ Examples:
                     model_name=args.model,
                     input_tokens=result.input_tokens,
                     output_tokens=result.output_tokens,
-                    backport_comparison=result.backport_comparison
+                    backport_comparison=result.backport_comparison,
+                    phase_times=result.phase_times
                 )
+                save_pruned_findings(metadata_gen, commit, result, commit_dir)
 
                 # Write output files to commit directory
                 report_path = os.path.join(commit_dir, "review-inline.txt")

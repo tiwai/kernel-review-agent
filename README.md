@@ -499,9 +499,18 @@ python kernel_review_agent.py HEAD --skip-verify-step skeptic
 python kernel_review_agent.py HEAD --skip-verify-step skeptic,fixcheck
 ```
 
-Steps: `verify` (adversarial Task 3; same as `--skip-verification`), `tools`
+Steps: `categorize` (Task 1; the regression analysis then numbers the changes
+itself), `verify` (adversarial Task 3; same as `--skip-verification`), `tools`
 (Phase 2 deep-dive), `skeptic` (Phase 3 free-form skeptic pass), `fixcheck`
 (Phase 4 later-fix check). The option is repeatable and accepts comma-separated lists.
+
+`tools` is skipped by default: its keyword-based verifiers rarely change the
+result and the Phase 3 skeptic pass covers the same ground.  Use
+`--enable-verify-step tools` to run it anyway.
+
+Each review records the wall-clock seconds of every step as `phase-times` in
+`review-metadata.json`, and the findings discarded by the pre-pass, Task 3,
+Phase 2 and Phase 3 are saved with a `pruned_reason` in `review-pruned.json`.
 
 **When to use `--skip-verification`:**
 - Quick initial scans of large commit ranges

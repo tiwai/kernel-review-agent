@@ -5,6 +5,8 @@ import re
 import functools
 import subprocess
 import sys
+import time
+from contextlib import contextmanager
 from typing import List, Dict, Optional
 from dataclasses import dataclass
 
@@ -39,6 +41,10 @@ class ReviewResult:
     pre_verification_findings: Optional[List[Dict]] = None  # Findings before Task 3 verification
     categories: Optional[List[Dict]] = None  # Change categories from Task 1
     code_context_formatted: Optional[str] = None  # Code context for re-verification
+    # Findings discarded by the verification steps, each with a 'pruned_reason'
+    pruned_findings: Optional[List[Dict]] = None
+    # Wall-clock seconds spent in each review step
+    phase_times: Optional[Dict[str, float]] = None
 
 
 class ReviewWorkflow:
@@ -78,7 +84,7 @@ class ReviewWorkflow:
             max_tool_iterations: Max tool-call iterations per step (None = use config default)
             stop_after: Stop workflow after stage ('categorize', 'analyze', 'verify', or None for full)
             git_dir: Path to the git repository (used for file-existence checks)
-            skip_steps: Verification steps to skip ('verify', 'tools', 'skeptic', 'fixcheck')
+            skip_steps: Steps to skip ('categorize', 'verify', 'tools', 'skeptic', 'fixcheck')
         """
         self.llm = llm_client
         self.prompts = prompt_loader
@@ -94,6 +100,18 @@ class ReviewWorkflow:
         self.max_tool_iterations = max_tool_iterations if max_tool_iterations is not None else config.MAX_TOOL_ITERATIONS
         self.stop_after = stop_after
         self.git_dir = git_dir
+        self.phase_times: Dict[str, float] = {}
+        self.pruned: List[Dict] = []
+
+    @contextmanager
+    def _timed(self, step: str):
+        """Accumulate the wall-clock time of a review step into self.phase_times."""
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.phase_times[step] = round(
+                self.phase_times.get(step, 0.0) + time.monotonic() - start, 2)
 
     def reverify_from_json(self, json_path: str) -> ReviewResult:
         """
@@ -418,6 +436,10 @@ class ReviewWorkflow:
         """
         # Reset token usage counters at the start of each review
         self.llm.reset_token_usage()
+        # Fresh per-review step timings and pruned findings; subclasses add
+        # their own phases to the same objects
+        self.phase_times = {}
+        self.pruned = []
 
         if self.verbose:
             print(f"\nReviewing commit {commit.sha[:12]}...")
@@ -432,7 +454,8 @@ class ReviewWorkflow:
             print(f"Files changed: {len(commit.files)}")
             print(f"Diff size: {len(commit.diff)} chars")
 
-        context = self._gather_context(commit)
+        with self._timed('context'):
+            context = self._gather_context(commit)
 
         if self.debug:
             print(f"Context gathered:")
@@ -453,7 +476,13 @@ class ReviewWorkflow:
             print(f"Task 1: Categorizing changes")
             print(f"Calling LLM for categorization...")
 
-        categories = self._categorize_changes(commit, context, commit_output_dir)
+        if 'categorize' in self.skip_steps:
+            if self.verbose:
+                print("      Skipped (--skip-verify-step categorize)")
+            categories = []
+        else:
+            with self._timed('categorize'):
+                categories = self._categorize_changes(commit, context, commit_output_dir)
 
         if self.verbose:
             print(f"      Found {len(categories)} change categories")
@@ -474,7 +503,8 @@ class ReviewWorkflow:
                 input_tokens=token_usage['prompt_tokens'],
                 output_tokens=token_usage['completion_tokens'],
                 categories=categories,
-                code_context_formatted=context.get('code_context_formatted')
+                code_context_formatted=context.get('code_context_formatted'),
+                phase_times=self.phase_times
             )
 
         # Task 2: Analyze for regressions (LLM-driven)
@@ -485,7 +515,8 @@ class ReviewWorkflow:
             print(f"Loading subsystem guides: {subsystems}")
             print(f"Calling LLM for regression analysis...")
 
-        findings = self._analyze_regressions(commit, categories, context, subsystems, commit_output_dir)
+        with self._timed('analyze'):
+            findings = self._analyze_regressions(commit, categories, context, subsystems, commit_output_dir)
 
         if self.verbose:
             print(f"      Found {len(findings)} potential issues")
@@ -507,7 +538,8 @@ class ReviewWorkflow:
                 output_tokens=token_usage['completion_tokens'],
                 pre_verification_findings=findings,
                 categories=categories,
-                code_context_formatted=context.get('code_context_formatted')
+                code_context_formatted=context.get('code_context_formatted'),
+                phase_times=self.phase_times
             )
 
         # Task 2.5: Upstream verification (conditional)
@@ -518,9 +550,10 @@ class ReviewWorkflow:
             if self.debug:
                 print(f"Task 2.5: Upstream verification")
 
-            upstream_verification_result = self.upstream_verifier.verify_against_upstream(
-                commit, findings
-            )
+            with self._timed('upstream'):
+                upstream_verification_result = self.upstream_verifier.verify_against_upstream(
+                    commit, findings
+                )
 
             # Annotate findings with upstream status
             findings_in_upstream = set(
@@ -552,7 +585,9 @@ class ReviewWorkflow:
                 print(f"Task 3: Verifying findings")
                 print(f"Applying false-positive checks to {len(findings)} findings...")
 
-            verified = self._verify_findings(findings, context, commit, commit_output_dir)
+            with self._timed('verify'):
+                verified = self._verify_findings(findings, context, commit, commit_output_dir,
+                                                 pruned_out=self.pruned)
 
             if self.verbose:
                 print(f"      {len(verified)} issues after verification")
@@ -575,9 +610,10 @@ class ReviewWorkflow:
         # verification phases defer this so it operates on the final findings.
         fix_patches = None
         if not self.defer_fix_proposal:
-            fix_patches = self._propose_fixes_for_findings(
-                commit, verified, context, categories
-            )
+            with self._timed('fix-proposal'):
+                fix_patches = self._propose_fixes_for_findings(
+                    commit, verified, context, categories
+                )
 
         if self.verbose:
             print(f"\nReview complete: {len(verified)} issue(s) found\n")
@@ -600,7 +636,9 @@ class ReviewWorkflow:
             # Pre-verification data for re-verification support
             pre_verification_findings=findings if not self.skip_verification else None,
             categories=categories,
-            code_context_formatted=context.get("code_context_formatted")
+            code_context_formatted=context.get("code_context_formatted"),
+            pruned_findings=self.pruned,
+            phase_times=self.phase_times
         )
 
     def _gather_context(self, commit: Commit) -> Dict:
@@ -1010,7 +1048,12 @@ JSON array:"""
         )
 
         # Build user prompt with categorized changes
-        categories_text = json.dumps(categories, indent=2)
+        if 'categorize' in self.skip_steps:
+            categories_text = ("(not pre-computed) First identify the distinct changes in the diff "
+                               "yourself and number them CHANGE-1, CHANGE-2, ... in diff order; "
+                               "use these ids in the category field of the findings.")
+        else:
+            categories_text = json.dumps(categories, indent=2)
 
         # Build commit context with message if available
         commit_context = f"Subject: {commit.subject}"
@@ -1331,6 +1374,8 @@ JSON array (empty [] if false positive):"""
                     # If parsing fails for one finding, we err on the side of caution with small models
                     if self.debug:
                         print(f"Verification failed to return JSON for finding {i+1}")
+                    if pruned_out is not None:
+                        pruned_out.append({**finding, 'pruned_reason': 'verify-no-json'})
             except Exception as e:
                 if self.debug:
                     print(f"Error verifying finding {i+1}: {e}")

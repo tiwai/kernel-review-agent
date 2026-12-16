@@ -2,6 +2,8 @@
 
 import json
 import re
+import time
+from contextlib import nullcontext
 from typing import List, Dict, Optional
 
 from .workflow import ReviewWorkflow, ReviewResult, verification_phase
@@ -72,12 +74,13 @@ class HybridReviewWorkflow(ReviewWorkflow):
     def execute_review(self, commit: Commit, commit_output_dir: Optional[str] = None) -> ReviewResult:
         result = self._execute_review_phases(commit, commit_output_dir)
         # No point in patching what a later commit already fixed on the target branch
-        result.fix_patches = self._propose_fixes_for_findings(
-            commit,
-            [f for f in result.findings if f.get('fix-status') != 'fixed'],
-            {'code_context_formatted': result.code_context_formatted},
-            result.categories or [],
-        )
+        to_fix = [f for f in result.findings if f.get('fix-status') != 'fixed']
+        with self._timed('fix-proposal') if self.propose_fixes and to_fix else nullcontext():
+            result.fix_patches = self._propose_fixes_for_findings(
+                commit, to_fix,
+                {'code_context_formatted': result.code_context_formatted},
+                result.categories or [],
+            )
         return result
 
     def _execute_review_phases(self, commit: Commit, commit_output_dir: Optional[str] = None) -> ReviewResult:
@@ -99,6 +102,7 @@ class HybridReviewWorkflow(ReviewWorkflow):
         # Phase 0: Backport verification
         backport_comparison = None
         backport_info_for_llm = None
+        backport_start = time.monotonic()
 
         if commit.upstream_commit:
             if self.verbose:
@@ -129,7 +133,12 @@ class HybridReviewWorkflow(ReviewWorkflow):
             # Append backport analysis to commit message for LLM context
             commit.message = commit.message + "\n\n" + backport_info_for_llm
 
+        backport_time = time.monotonic() - backport_start
+
         result = super().execute_review(commit, commit_output_dir)
+        if commit.upstream_commit:
+            # super() reset the timings at its start
+            self.phase_times['backport'] = round(backport_time, 2)
 
         # Restore original commit message
         commit.message = original_commit_message
@@ -152,7 +161,11 @@ class HybridReviewWorkflow(ReviewWorkflow):
                 print(f"\n=== Phase 2: Deep-dive Verification ({len(result.findings)} findings) ===")
 
             pre_phase2_count = len(result.findings)
-            verified_findings = self._verify_findings_with_tools(commit, result.findings)
+            with self._timed('tools'):
+                verified_findings = self._verify_findings_with_tools(commit, result.findings)
+            kept = {id(f) for f in verified_findings}
+            self.pruned.extend({**f, 'pruned_reason': 'phase2-specialized'}
+                               for f in result.findings if id(f) not in kept)
 
             # Update result with verified findings
             result.findings = verified_findings
@@ -172,9 +185,11 @@ class HybridReviewWorkflow(ReviewWorkflow):
                 print(f"\n=== Phase 3: Free-form Skeptic Pass ({len(verified_findings)} findings) ===")
 
             pre_phase3_count = len(verified_findings)
-            verified_findings = self._free_form_skeptic_pass(
-                commit, verified_findings, result.code_context_formatted
-            )
+            with self._timed('skeptic'):
+                verified_findings = self._free_form_skeptic_pass(
+                    commit, verified_findings, result.code_context_formatted
+                )
+            self.pruned.extend(self.skeptic_discards)
             result.findings = verified_findings
 
             if len(verified_findings) != pre_phase3_count:
@@ -215,10 +230,11 @@ class HybridReviewWorkflow(ReviewWorkflow):
         if self.verbose:
             print(f"\n=== Phase 4: Later-fix Check ({len(findings)} findings) ===")
         try:
-            self.fix_checker.check(
-                self.llm, commit, findings, self._resolve_upstream_sha(commit),
-                max_iterations=self.max_tool_iterations
-            )
+            with self._timed('fixcheck'):
+                self.fix_checker.check(
+                    self.llm, commit, findings, self._resolve_upstream_sha(commit),
+                    max_iterations=self.max_tool_iterations
+                )
         except Exception as e:
             # Never lose a review because of this optional step
             if self.verbose or self.debug:
@@ -298,7 +314,7 @@ class HybridReviewWorkflow(ReviewWorkflow):
         verified.extend(uaf_findings)
         
         for f in findings:
-            if 'use-after-free' in f.get('type', '').lower() or 'uaf' in f.get('type', '').lower():
+            if self._is_uaf_related(f):
                 specialized_verified_ids.add(id(f))
 
         # 4. Pass through all other findings not handled by specialized verifiers.
@@ -306,6 +322,10 @@ class HybridReviewWorkflow(ReviewWorkflow):
         # a coarser "REAL_BUG or HALLUCINATION" text-match introduces false negatives.
         other_findings = [f for f in findings if id(f) not in specialized_verified_ids]
         verified.extend(other_findings)
+
+        # A finding matched by several verifiers (e.g. lock and UAF) must not be duplicated
+        seen = set()
+        verified = [f for f in verified if not (id(f) in seen or seen.add(id(f)))]
 
         if self.verbose and other_findings:
             if not specialized_verified_ids:
@@ -612,6 +632,14 @@ Be concise but include the lock trace."""
 
         return verified
 
+    @staticmethod
+    def _is_uaf_related(f: Dict) -> bool:
+        """Selection of the UAF verifier, shared with the pass-through filter."""
+        ftype = f.get('type', '').lower()
+        msg = f.get('message', '').lower()
+        return ('use-after-free' in ftype or 'uaf' in ftype or 'use-after-free' in msg or
+                ('free' in msg and 'race' in msg))
+
     def _verify_uaf_issues(self, commit: Commit, findings: List[Dict]) -> List[Dict]:
         """
         Use tool calling to verify use-after-free issues.
@@ -620,13 +648,7 @@ Be concise but include the lock trace."""
         Many objects start with refcount > 1, so first decrement doesn't free.
         """
         # Find UAF-related findings
-        uaf_related = [
-            f for f in findings
-            if 'use-after-free' in f.get('type', '').lower() or
-               'uaf' in f.get('type', '').lower() or
-               'use-after-free' in f.get('message', '').lower() or
-               ('free' in f.get('message', '').lower() and 'race' in f.get('message', '').lower())
-        ]
+        uaf_related = [f for f in findings if self._is_uaf_related(f)]
 
         if not uaf_related:
             return []
